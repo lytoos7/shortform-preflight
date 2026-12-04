@@ -5,6 +5,15 @@ All notable changes to `shortform-preflight` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-04
+
+### Fixed
+- `retention-drop-forensics` is no longer skipped by the Skills CLI: its
+  SKILL.md description contained an unquoted `: ` ("retention risks: hook
+  dead air..."), which strict YAML parsers reject as a nested mapping. The
+  description is now quoted, and all five skills are discovered. (The same
+  latent defect existed in the superseded v1.2.0 lineage's copy of the file.)
+
 ## [1.3.0] - 2026-12-04
 
 ### Changed

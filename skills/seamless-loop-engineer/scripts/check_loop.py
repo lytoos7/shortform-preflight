@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-seamless-loop-engineer (v1.3.0): Audits end-to-start visual/audio loop seams via
+seamless-loop-engineer (v1.3.1): Audits end-to-start visual/audio loop seams via
 ffmpeg (RGB24 color + luminance delta, head/tail PCM silence, RMS jump) and checks
 scripts/subtitles for narrative loop bridges vs outro cliches.
 """

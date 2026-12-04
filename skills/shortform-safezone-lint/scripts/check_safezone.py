@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-shortform-safezone-lint (v1.3.0): Audits 9:16 images, videos (via ffmpeg),
+shortform-safezone-lint (v1.3.1): Audits 9:16 images, videos (via ffmpeg),
 and Remotion/Tailwind/HTML/CSS/SVG templates for UI overlay collisions across
 Instagram Reels, YouTube Shorts, and TikTok.
 

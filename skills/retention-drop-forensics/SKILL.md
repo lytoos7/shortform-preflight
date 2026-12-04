@@ -1,6 +1,6 @@
 ---
 name: retention-drop-forensics
-description: Audits vertical short-form videos (.mp4/.mov) and scripts for technical retention risks: hook dead air in the first second, mid-video silence gaps, style-aware visual stagnation (talking-head, documentary, fast-cut), and audio loudness/true-peak drift (configurable --target-lufs and --target-tp, defaulting to -14.0 LUFS / -1.5 dBTP). Outputs timestamped findings plus ready-to-run FFmpeg repair commands. Use when auditing Reels, Shorts, or TikTok pacing and audio mastering.
+description: "Audits vertical short-form videos (.mp4/.mov) and scripts for technical retention risks: hook dead air in the first second, mid-video silence gaps, style-aware visual stagnation (talking-head, documentary, fast-cut), and audio loudness/true-peak drift (configurable --target-lufs and --target-tp, defaulting to -14.0 LUFS / -1.5 dBTP). Outputs timestamped findings plus ready-to-run FFmpeg repair commands. Use when auditing Reels, Shorts, or TikTok pacing and audio mastering."
 ---
 
 # Retention Drop Forensics

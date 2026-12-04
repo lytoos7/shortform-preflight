@@ -1,6 +1,6 @@
 [project]
 name = "shortform-preflight"
-version = "1.3.0"
+version = "1.3.1"
 description = "5-in-1 Agent Skills suite and deterministic pre-upload technical QA linter for 9:16 vertical short-form videos."
 readme = "README.md"
 license = { text = "MIT" }

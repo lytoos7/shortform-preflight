@@ -1,4 +1,4 @@
-# 🎬 Shortform Preflight (`v1.3.0`)
+# 🎬 Shortform Preflight (`v1.3.1`)
 
 > **Deterministic pre-upload technical QA linter for Instagram Reels, YouTube Shorts, and TikTok.**  
 > Audit 9:16 layouts, subtitle readability, silence/loudness targets, and loop seams locally before you publish.

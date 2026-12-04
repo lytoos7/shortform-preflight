@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-retention-drop-forensics (v1.3.0): Audits short-form videos (.mp4/.mov) via
+retention-drop-forensics (v1.3.1): Audits short-form videos (.mp4/.mov) via
 ffmpeg/ffprobe for hook dead air, mid-video silence gaps, style-aware visual
 stagnation, and audio loudness/true-peak targets. Also supports pre-render
 pacing audits on .srt/.txt scripts.

@@ -249,7 +249,7 @@ class TestOrchestratorScoring(unittest.TestCase):
         self.assertEqual(possible, 100)
         self.assertGreaterEqual(data["overall_score"], 0)
         self.assertLessEqual(data["overall_score"], 100)
-        self.assertEqual(data["version"], "1.3.0")
+        self.assertEqual(data["version"], "1.3.1")
 
 
 if __name__ == "__main__":
