@@ -1,0 +1,106 @@
+{
+  "metadata": {
+    "last_verified": "2026-12-04",
+    "basis": "Approximate measurements of the Instagram Reels, YouTube Shorts, and TikTok player UI on 1080x1920 devices. Platform interfaces change over time and vary by device and app version, so treat these boundaries as conservative approximations and re-verify them against the current apps before relying on exact pixel values."
+  },
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "aspect_ratio": "9:16"
+  },
+  "universal_safe_box": {
+    "x1": 0.056,
+    "y1": 0.145,
+    "x2": 0.815,
+    "y2": 0.72,
+    "pixels_1080x1920": {
+      "left": 60,
+      "top": 278,
+      "right": 880,
+      "bottom": 1382,
+      "width": 820,
+      "height": 1104
+    },
+    "note": "Intersection safe area clear of UI overlays across Instagram Reels, YouTube Shorts, and TikTok."
+  },
+  "platforms": {
+    "instagram_reels": {
+      "label": "Instagram Reels",
+      "danger_zones": [
+        {
+          "name": "top_status_and_camera",
+          "x1": 0.0,
+          "y1": 0.0,
+          "x2": 1.0,
+          "y2": 0.13
+        },
+        {
+          "name": "right_action_rail",
+          "x1": 0.83,
+          "y1": 0.48,
+          "x2": 1.0,
+          "y2": 0.84
+        },
+        {
+          "name": "bottom_profile_caption_audio",
+          "x1": 0.0,
+          "y1": 0.74,
+          "x2": 1.0,
+          "y2": 1.0
+        }
+      ]
+    },
+    "youtube_shorts": {
+      "label": "YouTube Shorts",
+      "danger_zones": [
+        {
+          "name": "top_search_menu",
+          "x1": 0.0,
+          "y1": 0.0,
+          "x2": 1.0,
+          "y2": 0.14
+        },
+        {
+          "name": "right_action_rail",
+          "x1": 0.82,
+          "y1": 0.42,
+          "x2": 1.0,
+          "y2": 0.85
+        },
+        {
+          "name": "bottom_channel_title_audio",
+          "x1": 0.0,
+          "y1": 0.76,
+          "x2": 1.0,
+          "y2": 1.0
+        }
+      ]
+    },
+    "tiktok": {
+      "label": "TikTok",
+      "danger_zones": [
+        {
+          "name": "top_for_you_tabs",
+          "x1": 0.0,
+          "y1": 0.0,
+          "x2": 1.0,
+          "y2": 0.145
+        },
+        {
+          "name": "right_action_rail",
+          "x1": 0.815,
+          "y1": 0.44,
+          "x2": 1.0,
+          "y2": 0.84
+        },
+        {
+          "name": "bottom_caption_music_nav",
+          "x1": 0.0,
+          "y1": 0.72,
+          "x2": 1.0,
+          "y2": 1.0
+        }
+      ]
+    }
+  }
+}

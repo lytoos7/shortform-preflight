@@ -1,0 +1,11 @@
+[project]
+name = "shortform-preflight"
+version = "1.2.0"
+description = "5-in-1 Agent Skills suite and deterministic pre-upload QA auditor for Instagram Reels, YouTube Shorts, and TikTok."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["agent-skills", "reels", "youtube-shorts", "tiktok", "ffmpeg", "video-qa", "subtitles"]
+
+[project.optional-dependencies]
+vision = ["Pillow>=10.0.0"]

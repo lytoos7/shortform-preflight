@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+preflight_report.md
+examples/demo_frame.png
+examples/demo_overlay.png
+examples/demo_video.mp4
+examples/sample-captions-fixed.srt

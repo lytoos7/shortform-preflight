@@ -1,0 +1,65 @@
+name: Shortform Preflight QA
+
+on:
+  pull_request:
+    branches: [ main, master ]
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install optional Pillow dependency
+        run: pip install -r requirements.txt
+
+      - name: Run Unit Tests
+        run: python3 -m unittest discover -s tests -v
+
+  preflight-demo:
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Shortform Preflight on Demo Assets
+        id: preflight
+        continue-on-error: true
+        run: |
+          python3 skills/shortform-preflight/scripts/run_preflight.py \
+            --captions examples/sample-captions.srt \
+            --code examples/sample-overlay.tsx > preflight_report.md
+          cat preflight_report.md
+
+      - name: Comment Scorecard on Pull Request
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const report = fs.readFileSync('preflight_report.md', 'utf8');
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: report.slice(0, 60000)
+            });
