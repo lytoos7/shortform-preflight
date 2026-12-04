@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate a realistic 1080x1920 demo PNG frame with deliberate Reels/Shorts/TikTok
+Generate a 1080x1920 demo PNG frame with deliberate Reels/Shorts/TikTok
 HUD collisions so you can test shortform-safezone-lint & shortform-preflight locally.
 """
 

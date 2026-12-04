@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
 """
-shortform-safezone-lint (v1.1): Audits 9:16 images, videos (via ffmpeg),
+shortform-safezone-lint (v1.3.0): Audits 9:16 images, videos (via ffmpeg),
 and Remotion/Tailwind/HTML/CSS/SVG templates for UI overlay collisions across
 Instagram Reels, YouTube Shorts, and TikTok.
 
-Upgrades in v1.1:
-- Background-aware contrast & edge signature to reduce false positives on textured footage.
-- Configurable --sensitivity (low/medium/high) and multi-frame video sampling (default 7).
-- Full code-mode support for Tailwind CSS classes, percentage units (%), px, and SVG coordinates.
-- Grouped cross-platform findings + clearly annotated visual overlay PNG.
-
-Upgrades in v1.2:
-- CSS rem/em units are converted at the standard 16px root size instead of being
-  misread as raw px (40rem = 640px is safe and no longer flagged as ~40px).
-- Code mode detects the template's declared canvas size (style width/height,
-  width/height attributes, or SVG viewBox) and scales px values to the
-  1080x1920 reference before judging them; percentages were already relative.
+- Visual mode uses a lightweight local edge-and-contrast heuristic (not OCR).
+- Code mode evaluates px, %, rem, em, vh, vw, Tailwind classes, and SVG text
+  coordinates scaled dynamically to the template's declared canvas dimensions.
 """
 
 import argparse
@@ -50,6 +41,72 @@ def load_hud_zones(path: Path = DEFAULT_ZONES_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def parse_canvas_arg(canvas_str: str) -> tuple[int, int]:
+    m = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", canvas_str)
+    if not m:
+        raise ValueError(f"Invalid --canvas format '{canvas_str}'. Expected WxH (e.g., 1080x1920).")
+    w, h = int(m.group(1)), int(m.group(2))
+    if w <= 0 or h <= 0:
+        raise ValueError("Canvas width and height must be positive integers.")
+    return w, h
+
+
+def detect_template_canvas(text: str) -> tuple[int, int] | None:
+    """Attempt to infer vertical canvas width & height declared in SVG/React/CSS template code."""
+    # 1. SVG viewBox="0 0 W H"
+    m_vb = re.search(r'viewBox\s*=\s*["\']\s*0\s+0\s+(\d+)\s+(\d+)\s*["\']', text)
+    if m_vb:
+        w, h = int(m_vb.group(1)), int(m_vb.group(2))
+        if w >= 200 and h >= 300 and h > w:
+            return w, h
+
+    # 2. Inline React style or Remotion Composition: width: 1080, height: 1920 or width={540} height={960}
+    m_pair = re.search(
+        r'\bwidth\s*(?::|=)\s*[{("\']?(\d+)(?:px)?[})"\']?[^;\n]{0,60}?\bheight\s*(?::|=)\s*[{("\']?(\d+)(?:px)?[})"\']?',
+        text,
+        re.DOTALL,
+    )
+    if m_pair:
+        w, h = int(m_pair.group(1)), int(m_pair.group(2))
+        if w >= 200 and h >= 300 and h > w:
+            return w, h
+
+    return None
+
+
+def parse_css_length_to_px(
+    raw_val: str,
+    axis_px: int,
+    canvas_w: int,
+    canvas_h: int,
+    root_font_size: float = 16.0,
+) -> float | None:
+    """
+    Convert a CSS length token (px, bare number, %, rem, em, vh, vw) to pixels
+    relative to the given axis and canvas dimensions.
+    Returns None for unsupported or unknown units so they are never misread as px.
+    """
+    token = raw_val.strip().strip("'\"")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([a-zA-Z%]*)", token)
+    if not m:
+        return None
+
+    num = float(m.group(1))
+    unit = m.group(2).lower()
+
+    if unit in ("", "px"):
+        return num
+    if unit == "%":
+        return (num / 100.0) * axis_px
+    if unit in ("rem", "em"):
+        return num * root_font_size
+    if unit == "vh":
+        return (num / 100.0) * canvas_h
+    if unit == "vw":
+        return (num / 100.0) * canvas_w
+    return None
+
+
 def analyze_image_pil(
     img_path: Path,
     zones: dict,
@@ -68,7 +125,7 @@ def analyze_image_pil(
             "platform": "Reels / Shorts / TikTok",
             "zone": "aspect_ratio",
             "detail": f"Canvas is {w}x{h} (ratio {ratio:.2f}), not standard 9:16 vertical (0.56). Platforms may crop or letterbox.",
-            "fix": "Render or export at 1080x1920 (9:16 aspect ratio)."
+            "fix": "Render or export at 9:16 vertical aspect ratio (e.g., 1080x1920)."
         })
 
     sw, sh = 270, 480
@@ -91,20 +148,15 @@ def analyze_image_pil(
     safe_edges = sum(edges[y][x] for y in range(sy1, sy2) for x in range(sx1, sx2))
     safe_density = safe_edges / safe_area_px
 
-    # Group collisions by zone category (top / right / bottom) across platforms
     grouped_hits: dict[str, dict] = {}
     colliding_boxes = []
 
     bw, bh = 24, 16
-    for plat_key, plat_data in zones["platforms"].items():
+    for _, plat_data in zones["platforms"].items():
         for dz in plat_data["danger_zones"]:
             x1, y1 = int(dz["x1"] * sw), int(dz["y1"] * sh)
             x2, y2 = int(dz["x2"] * sw), int(dz["y2"] * sh)
 
-            # Evaluate localized 24x16 blocks for crisp text/UI signature:
-            # Must have BOTH high edge density AND strong local luminance contrast (min-to-max spread)
-            # AND stand out above uniform noisy textures (block density must exceed ambient zone median/average).
-            block_scores = []
             best_block_density = 0.0
             best_block_contrast = 0
 
@@ -122,13 +174,10 @@ def analyze_image_pil(
                                 hi = v
                     bd = cnt / (bw * bh)
                     contrast = hi - lo
-                    block_scores.append(bd)
                     if contrast >= preset["contrast_min"] and bd > best_block_density:
                         best_block_density = bd
                         best_block_contrast = contrast
 
-            # Background texture guard: if the entire image safe area is extremely busy (>=0.18 ambient edges)
-            # AND this danger zone is uniform noise (low contrast), raise the bar.
             effective_warn = preset["peak_warn"]
             effective_crit = preset["peak_crit"]
             if safe_density >= 0.18:
@@ -136,7 +185,7 @@ def analyze_image_pil(
                 effective_crit += 0.08
 
             if best_block_density >= effective_warn and best_block_contrast >= preset["contrast_min"]:
-                zcat = dz["name"].split("_")[0]  # top / right / bottom
+                zcat = dz["name"].split("_")[0]
                 sev = "CRITICAL" if (zcat in ("bottom", "right") and best_block_density >= effective_crit) else "HIGH"
                 colliding_boxes.append((dz["x1"], dz["y1"], dz["x2"], dz["y2"], plat_data["label"], zcat))
 
@@ -154,13 +203,19 @@ def analyze_image_pil(
                 entry["peak_edge_density"] = max(entry["peak_edge_density"], round(best_block_density, 3))
                 entry["peak_contrast"] = max(entry["peak_contrast"], int(best_block_contrast))
 
+    safe_top_px = round(sb["y1"] * h)
+    safe_bottom_px = round(sb["y2"] * h)
+    safe_right_px = round(sb["x2"] * w)
+    min_bottom_margin_px = h - safe_bottom_px
+    min_right_margin_px = w - safe_right_px
+
     for zcat, hit in grouped_hits.items():
         if zcat == "bottom":
-            fix_msg = "Move bottom text/CTA up so y <= 1382px (bottom >= 538px / >= 28% on 1080x1920)."
+            fix_msg = f"Move bottom text/CTA up so y <= {safe_bottom_px}px (bottom >= {min_bottom_margin_px}px / >= 28% on {w}x{h})."
         elif zcat == "right":
-            fix_msg = "Shift right-aligned elements left so x <= 880px (right margin >= 200px / >= 18.5%)."
+            fix_msg = f"Shift right-aligned elements left so x <= {safe_right_px}px (right margin >= {min_right_margin_px}px / >= 18.5%)."
         else:
-            fix_msg = "Move top title/badge down so y >= 278px (top margin >= 278px / >= 14.5%)."
+            fix_msg = f"Move top title/badge down so y >= {safe_top_px}px (top margin >= {safe_top_px}px / >= 14.5%)."
 
         plat_str = ", ".join(hit["platforms"])
         findings.append({
@@ -170,8 +225,9 @@ def analyze_image_pil(
             "peak_edge_density": hit["peak_edge_density"],
             "peak_contrast": hit["peak_contrast"],
             "detail": (
-                f"High-contrast foreground/text detected in `{zcat}` HUD zone affecting {plat_str} "
-                f"(peak edge density {hit['peak_edge_density']:.2f}, contrast {hit['peak_contrast']}/255)."
+                f"High-contrast visual activity detected in `{zcat}` HUD zone affecting {plat_str} "
+                f"(edge-contrast heuristic: density {hit['peak_edge_density']:.2f}, contrast {hit['peak_contrast']}/255). "
+                "Verify whether this is foreground text/CTA or intentional background footage."
             ),
             "fix": fix_msg,
         })
@@ -181,22 +237,18 @@ def analyze_image_pil(
         overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
 
-        # Draw platform union danger tint (red translucent)
         for plat_data in zones["platforms"].values():
             for dz in plat_data["danger_zones"]:
                 rect = [int(dz["x1"] * w), int(dz["y1"] * h), int(dz["x2"] * w), int(dz["y2"] * h)]
                 draw.rectangle(rect, fill=(220, 38, 38, 38))
 
-        # Highlight colliding zones with bold red border
         for x1, y1, x2, y2, _, _ in colliding_boxes:
             rect = [int(x1 * w), int(y1 * h), int(x2 * w), int(y2 * h)]
             draw.rectangle(rect, outline=(255, 55, 55, 240), width=max(3, w // 180))
 
-        # Draw universal safe box in green
         safe_rect = [int(sb["x1"] * w), int(sb["y1"] * h), int(sb["x2"] * w), int(sb["y2"] * h)]
         draw.rectangle(safe_rect, outline=(34, 197, 94, 245), width=max(4, w // 150))
 
-        # Draw crisp badge labels on overlay
         def draw_tag(tx: int, ty: int, label: str, bg: tuple[int, int, int, int]):
             pad_x, pad_y = 10, 6
             tw = len(label) * 7 + pad_x * 2
@@ -206,11 +258,11 @@ def analyze_image_pil(
 
         draw_tag(safe_rect[0] + 12, safe_rect[1] + 12, "UNIVERSAL SAFE ZONE (REELS + SHORTS + TIKTOK)", (22, 163, 74, 230))
         if "top" in grouped_hits:
-            draw_tag(24, 24, "COLLISION: TOP NAV / CAMERA HUD", (220, 38, 38, 235))
+            draw_tag(24, 24, "HUD OVERLAP ALERT: TOP NAV / CAMERA", (220, 38, 38, 235))
         if "right" in grouped_hits:
-            draw_tag(max(24, int(0.62 * w)), int(0.45 * h), "COLLISION: RIGHT ACTION RAIL", (220, 38, 38, 235))
+            draw_tag(max(24, int(0.58 * w)), int(0.45 * h), "HUD OVERLAP ALERT: RIGHT RAIL", (220, 38, 38, 235))
         if "bottom" in grouped_hits:
-            draw_tag(24, int(0.74 * h), "COLLISION: BOTTOM CAPTION & AUDIO HUD", (220, 38, 38, 235))
+            draw_tag(24, int(0.74 * h), "HUD OVERLAP ALERT: BOTTOM CAPTION / AUDIO", (220, 38, 38, 235))
 
         composed = Image.alpha_composite(rgba, overlay).convert("RGB")
         overlay_out.parent.mkdir(parents=True, exist_ok=True)
@@ -222,6 +274,8 @@ def analyze_image_pil(
     return {
         "module": "shortform-safezone-lint",
         "mode": "image",
+        "detection_method": "edge-contrast-heuristic",
+        "hud_zones_verified": zones.get("last_verified", "unknown"),
         "input": str(img_path),
         "dimensions": f"{w}x{h}",
         "sensitivity": sensitivity,
@@ -272,7 +326,6 @@ def analyze_video(
     except ValueError:
         duration = 5.0
 
-    # Sample evenly across the timeline (default 7 frames) to catch mid-video titles/CTAs
     n = max(3, min(15, samples))
     start_t = min(0.5, duration * 0.08)
     end_t = max(start_t + 0.1, duration - min(0.8, duration * 0.08))
@@ -325,61 +378,40 @@ def analyze_video(
     return worst_report
 
 
-ROOT_FONT_PX = 16.0  # CSS reference: 1rem = 1em = 16px unless the root font size is overridden
-
-
-def _parse_css_dimension_to_px(raw_val: str, axis_px: int) -> float | None:
-    raw_val = raw_val.strip().strip("'\"")
-    if raw_val.endswith("%"):
-        try:
-            return (float(raw_val[:-1]) / 100.0) * axis_px
-        except ValueError:
-            return None
-    m_rem = re.fullmatch(r"(\d+(?:\.\d+)?)(?:rem|em)", raw_val)
-    if m_rem:
-        return float(m_rem.group(1)) * ROOT_FONT_PX
-    m_px = re.fullmatch(r"(\d+(?:\.\d+)?)(?:px)?", raw_val)
-    if m_px:
-        return float(m_px.group(1))
-    return None
-
-
-def _detect_canvas_px(text: str) -> tuple[int, int]:
-    """Detect the canvas size a template declares for itself (default 1080x1920).
-
-    Looks for a width+height pair on one line / in one style object first,
-    then an SVG viewBox, then any width and height attributes.
+def analyze_code_file(
+    code_path: Path,
+    zones: dict,
+    canvas: tuple[int, int] | None = None,
+    root_font_size: float = 16.0,
+) -> dict:
     """
-    m = re.search(r"width\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)[^}\n]*height\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)", text)
-    if m:
-        return int(float(m.group(1))), int(float(m.group(2)))
-    m = re.search(r"height\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)[^}\n]*width\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)", text)
-    if m:
-        return int(float(m.group(2))), int(float(m.group(1)))
-    m = re.search(r"viewBox\s*=\s*[\"']\s*0\s+0\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)[\"']", text)
-    if m:
-        return int(float(m.group(1))), int(float(m.group(2)))
-    mw = re.search(r"\bwidth\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)", text)
-    mh = re.search(r"\bheight\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)", text)
-    if mw and mh:
-        return int(float(mw.group(1))), int(float(mh.group(1)))
-    return 1080, 1920
-
-
-def analyze_code_file(code_path: Path, zones: dict) -> dict:
-    """Static CSS / Remotion / Tailwind / HTML / SVG coordinate collision audit for 1080x1920."""
+    Static CSS / Remotion / Tailwind / HTML / SVG coordinate collision audit.
+    Automatically detects template canvas size (or uses --canvas WxH) and scales
+    HUD safe boundaries proportionally. Supports px, %, rem, em, vh, vw, and Tailwind.
+    """
     text = code_path.read_text(encoding="utf-8", errors="ignore")
     lines = text.splitlines()
-    sb = zones["universal_safe_box"]["pixels_1080x1920"]
-    min_bottom_margin = 1920 - sb["bottom"]  # 538px (~28.0%)
-    min_right_margin = 1080 - sb["right"]    # 200px (~18.5%)
-    min_top_margin = sb["top"]               # 278px (~14.5%)
 
-    # px values are judged on the 1080x1920 reference; scale them from the
-    # canvas the template declares for itself (percentages are relative already).
-    canvas_w, canvas_h = _detect_canvas_px(text)
-    scale_x = 1080.0 / canvas_w if canvas_w else 1.0
-    scale_y = 1920.0 / canvas_h if canvas_h else 1.0
+    if canvas is not None:
+        canvas_w, canvas_h = canvas
+        canvas_source = "cli"
+    else:
+        detected = detect_template_canvas(text)
+        if detected is not None:
+            canvas_w, canvas_h = detected
+            canvas_source = "auto-detected"
+        else:
+            ref = zones.get("reference_canvas", {"width": 1080, "height": 1920})
+            canvas_w, canvas_h = int(ref["width"]), int(ref["height"])
+            canvas_source = "default-reference"
+
+    sb = zones["universal_safe_box"]
+    safe_top_y = round(sb["y1"] * canvas_h)
+    safe_bottom_y = round(sb["y2"] * canvas_h)
+    min_top_margin = safe_top_y                          # ~14.5% of height
+    min_bottom_margin = canvas_h - safe_bottom_y         # ~28.0% of height
+    min_right_margin = canvas_w - round(sb["x2"] * canvas_w)  # ~18.5% of width
+    crit_bottom_cut = round(0.182 * canvas_h)            # ~350px on 1920h
 
     findings = []
 
@@ -390,91 +422,90 @@ def analyze_code_file(code_path: Path, zones: dict) -> dict:
         code_line = re.sub(r"(?<!:)//.*$", "", raw_line)
         code_line = re.sub(r"/\*.*?\*/", "", code_line)
 
-        # 1. CSS / React style: bottom, top, right (supports px, bare numbers, and %)
-        for prop, axis_px, axis_scale, min_req, zname, sev_crit_cut in [
-            ("bottom", canvas_h, scale_y, min_bottom_margin, "bottom_hud_zone", 350),
-            ("top", canvas_h, scale_y, min_top_margin, "top_hud_zone", 120),
-            ("right", canvas_w, scale_x, min_right_margin, "right_hud_zone", 90),
+        # 1. CSS / React style: bottom, top, right — captures full numeric+unit token cleanly
+        for prop, axis_px, min_req, zname in [
+            ("bottom", canvas_h, min_bottom_margin, "bottom_hud_zone"),
+            ("top", canvas_h, min_top_margin, "top_hud_zone"),
+            ("right", canvas_w, min_right_margin, "right_hud_zone"),
         ]:
-            m_prop = re.search(rf"\b{prop}\s*:\s*(['\"]?\d+(?:\.\d+)?(?:px|%|rem|em)?['\"]?)", code_line)
-            if m_prop:
-                raw_px = _parse_css_dimension_to_px(m_prop.group(1), axis_px)
-                px_val = (raw_px * axis_scale) if raw_px is not None else None
+            # Match full token including any trailing unit characters so "40rem" is NEVER truncated to "40"
+            for m_prop in re.finditer(rf"\b{prop}\s*:\s*(['\"]?\d+(?:\.\d+)?\s*[a-zA-Z%]*['\"]?)", code_line):
+                raw_tok = m_prop.group(1).strip()
+                px_val = parse_css_length_to_px(raw_tok, axis_px, canvas_w, canvas_h, root_font_size)
                 if px_val is not None and (prop == "bottom" or px_val > 0) and px_val < min_req:
-                    sev = "CRITICAL" if (prop == "bottom" and px_val < sev_crit_cut) else "HIGH"
-                    ref_axis = 1080 if prop == "right" else 1920
-                    pct_req = round((min_req / ref_axis) * 100, 1)
+                    sev = "CRITICAL" if (prop == "bottom" and px_val < crit_bottom_cut) else "HIGH"
+                    pct_req = round((min_req / axis_px) * 100, 1)
+                    rec_px = min_req + max(10, round(0.01 * axis_px))
                     findings.append({
                         "severity": sev,
                         "platform": "Reels / Shorts / TikTok",
                         "zone": zname,
                         "line": i,
-                        "detail": f"`{prop}: {m_prop.group(1).strip()}` (~{px_val:.0f}px) enters the {prop} HUD zone (requires >= {min_req}px / {pct_req}% on 1080x1920).",
+                        "detail": (
+                            f"`{prop}: {raw_tok}` (~{px_val:.0f}px on {canvas_w}x{canvas_h}) enters the {prop} HUD zone "
+                            f"(requires >= {min_req}px / {pct_req}%)."
+                        ),
                         "snippet": raw_line.strip(),
-                        "fix": f"Change to `{prop}: {int(round((min_req + 20) / axis_scale))}px` (or `{pct_req + 1:.0f}%`).",
+                        "fix": f"Change to `{prop}: {rec_px}px` (or `{pct_req + 1:.0f}%` / `{rec_px / root_font_size:.1f}rem`).",
                     })
 
-        # 2. Tailwind CSS classes: bottom-10, bottom-[180px], bottom-[12%], pb-12, top-8, right-4, pr-6
+        # 2. Tailwind CSS classes: bottom-10, bottom-[40rem], bottom-[180px], bottom-[12%], pb-12, top-8, right-4
         for tw_match in re.finditer(r"\b(bottom|top|right|pb|pt|pr)-(\[[^\]]+\]|\d+(?:\.\d+)?)(?![\w-])", code_line):
             prefix, val_token = tw_match.group(1), tw_match.group(2)
             prop = {"pb": "bottom", "pt": "top", "pr": "right"}.get(prefix, prefix)
             axis_px = canvas_w if prop == "right" else canvas_h
-            axis_scale = scale_x if prop == "right" else scale_y
             min_req = {"bottom": min_bottom_margin, "top": min_top_margin, "right": min_right_margin}[prop]
 
             if val_token.startswith("[") and val_token.endswith("]"):
                 inner = val_token[1:-1]
-                px_val = _parse_css_dimension_to_px(inner, axis_px)
+                px_val = parse_css_length_to_px(inner, axis_px, canvas_w, canvas_h, root_font_size)
             else:
-                # Standard Tailwind spacing unit = 4px (0.25rem)
                 try:
-                    px_val = float(val_token) * 4.0
+                    # Standard Tailwind spacing scale: 1 unit = 0.25rem = root_font_size / 4
+                    px_val = float(val_token) * (root_font_size / 4.0)
                 except ValueError:
                     px_val = None
 
-            if px_val is not None:
-                px_val = px_val * axis_scale
-
             if px_val is not None and px_val < min_req and (prop == "bottom" or px_val > 0):
-                sev = "CRITICAL" if (prop == "bottom" and px_val < 350) else "HIGH"
+                sev = "CRITICAL" if (prop == "bottom" and px_val < crit_bottom_cut) else "HIGH"
+                rec_px = min_req + max(10, round(0.01 * axis_px))
                 findings.append({
                     "severity": sev,
                     "platform": "Reels / Shorts / TikTok",
                     "zone": f"{prop}_hud_zone",
                     "line": i,
-                    "detail": f"Tailwind class `{prefix}-{val_token}` (~{px_val:.0f}px on 1080x1920 canvas) enters the {prop} HUD zone (requires >= {min_req}px).",
+                    "detail": (
+                        f"Tailwind class `{prefix}-{val_token}` (~{px_val:.0f}px on {canvas_w}x{canvas_h} canvas) "
+                        f"enters the {prop} HUD zone (requires >= {min_req}px)."
+                    ),
                     "snippet": raw_line.strip(),
-                    "fix": f"Use `{prefix}-[{int(round((min_req + 20) / axis_scale))}px]` (or percentage `{prefix}-[{round((min_req / (1080 if prop == 'right' else 1920)) * 100) + 1}%]`).",
+                    "fix": f"Use `{prefix}-[{rec_px}px]` (or percentage `{prefix}-[{round((min_req / axis_px) * 100) + 1}%]`).",
                 })
 
-        # 3. SVG <text y="..."> and transform="translate(x, y)"
-        m_svg_y = re.search(r'<text[^>]*\by=["\'](\d+)["\']', code_line)
-        if m_svg_y:
-            val = int(m_svg_y.group(1))
-            val_ref = int(round(val * scale_y))
-            shown = f"{val}" if scale_y == 1.0 else f"{val} (~{val_ref}px on the 1080x1920 reference)"
-            if val_ref > sb["bottom"]:
+        # 3. SVG <text y="..."> scaled to detected canvas height (finditer handles minified single-line SVGs)
+        for m_svg_y in re.finditer(r'<text[^>]*\by=["\'](\d+(?:\.\d+)?)["\']', code_line):
+            val = float(m_svg_y.group(1))
+            if val > safe_bottom_y:
                 findings.append({
                     "severity": "CRITICAL",
                     "platform": "Reels / Shorts / TikTok",
                     "zone": "bottom_hud_zone",
                     "line": i,
-                    "detail": f"SVG `<text y=\"{shown}\">` exceeds universal safe bottom ({sb['bottom']}px).",
+                    "detail": f"SVG `<text y=\"{val:g}\">` exceeds universal safe bottom ({safe_bottom_y}px on {canvas_w}x{canvas_h}).",
                     "snippet": raw_line.strip(),
-                    "fix": f"Move SVG text to `y=\"{sb['bottom'] - 40}\"` or higher.",
+                    "fix": f"Move SVG text to `y=\"{max(0, safe_bottom_y - round(0.02 * canvas_h))}\"` or higher.",
                 })
-            elif val_ref < sb["top"]:
+            elif val < safe_top_y:
                 findings.append({
                     "severity": "HIGH",
                     "platform": "Reels / Shorts / TikTok",
                     "zone": "top_hud_zone",
                     "line": i,
-                    "detail": f"SVG `<text y=\"{shown}\">` is inside top HUD zone (< {sb['top']}px).",
+                    "detail": f"SVG `<text y=\"{val:g}\">` is inside top HUD zone (< {safe_top_y}px on {canvas_w}x{canvas_h}).",
                     "snippet": raw_line.strip(),
-                    "fix": f"Move SVG text to `y=\"{sb['top'] + 40}\"` or lower.",
+                    "fix": f"Move SVG text to `y=\"{safe_top_y + round(0.02 * canvas_h)}\"` or lower.",
                 })
 
-    # Cap penalty per zone type so repeated classes don't distort score unfairly
     zone_penalties: dict[str, int] = {}
     sev_pts = {"CRITICAL": 9, "HIGH": 5, "MEDIUM": 2}
     for f in findings:
@@ -485,8 +516,11 @@ def analyze_code_file(code_path: Path, zones: dict) -> dict:
     return {
         "module": "shortform-safezone-lint",
         "mode": "code",
+        "canvas": f"{canvas_w}x{canvas_h}",
+        "canvas_source": canvas_source,
+        "root_font_size_px": root_font_size,
+        "hud_zones_verified": zones.get("last_verified", "unknown"),
         "input": str(code_path),
-        "canvas_detected": f"{canvas_w}x{canvas_h}",
         "score": score,
         "max_score": 25,
         "findings": findings,
@@ -498,7 +532,9 @@ def main():
     parser.add_argument("input", help="Path to .png/.jpg image, .mp4/.mov video, or .tsx/.css/.html/.svg file")
     parser.add_argument("--overlay", metavar="OUT_PNG", help="Export annotated red/green HUD collision overlay PNG (image/video mode)")
     parser.add_argument("--samples", type=int, default=7, help="Number of timestamps to sample in video mode (default: 7)")
-    parser.add_argument("--sensitivity", choices=["low", "medium", "high"], default="medium", help="Contrast detection sensitivity (default: medium)")
+    parser.add_argument("--sensitivity", choices=["low", "medium", "high"], default="medium", help="Visual edge-contrast sensitivity (default: medium)")
+    parser.add_argument("--canvas", help="Override template canvas dimensions in code mode, e.g., 1080x1920 or 540x960")
+    parser.add_argument("--root-font-size", type=float, default=16.0, help="Root font size in px for rem/em conversion (default: 16)")
     parser.add_argument("--zones", default=str(DEFAULT_ZONES_PATH), help="Path to hud-zones.json")
     parser.add_argument("--json", action="store_true", help="Output JSON report")
     args = parser.parse_args()
@@ -520,7 +556,8 @@ def main():
     elif ext in VIDEO_EXTS:
         report = analyze_video(in_path, zones, overlay_out=overlay_out, samples=args.samples, sensitivity=args.sensitivity)
     elif ext in CODE_EXTS:
-        report = analyze_code_file(in_path, zones)
+        canvas_override = parse_canvas_arg(args.canvas) if args.canvas else None
+        report = analyze_code_file(in_path, zones, canvas=canvas_override, root_font_size=args.root_font_size)
     else:
         print(f"Error: Unsupported file extension: {ext}", file=sys.stderr)
         sys.exit(2)
@@ -533,6 +570,8 @@ def main():
     if "error" in report:
         print(f"Error: {report['error']}")
         sys.exit(1)
+    if report["mode"] == "code":
+        print(f"Canvas: {report['canvas']} ({report['canvas_source']}) | Root font: {report['root_font_size_px']:g}px")
     if not report["findings"]:
         print("No HUD collisions detected across Reels, Shorts, and TikTok safe zones.")
     else:

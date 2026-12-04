@@ -7,10 +7,10 @@ description: Lints and auto-fixes short-form subtitle files (.srt, .ass, Whisper
 
 Make mobile subtitles effortless to scan at arm's length on a 6-inch screen.
 
-## Short-Form Readability Standards
+## Short-Form Readability Heuristics
 
 - **Reading Speed (CPS):** Target `<= 18` characters/second (`> 22 CPS` is CRITICAL).
-- **Duration Window:** Minimum `0.45s` (no flicker), maximum `4.5s` (keep kinetic momentum).
+- **Duration Window:** Minimum `0.45s` (avoid unreadable flicker), maximum `4.5s` (maintain kinetic rhythm).
 - **Chunk Density:** `2–6 words` per screen (`<= 24` chars per line, `<= 2` lines).
 - **Clean Typography:** Zero timestamp overlaps, punctuation/conjunction-aware 2-line breaks, and no dangling single orphan words.
 
@@ -24,5 +24,4 @@ Make mobile subtitles effortless to scan at arm's length on a 6-inch screen.
    ```bash
    python3 skills/caption-readability-lint/scripts/lint_captions.py captions.srt --fix captions-fixed.srt
    ```
-   The fixer extends cue durations into available silent gaps (preserving `40ms` cue separation) to bring CPS down naturally without desyncing speech starts.
 3. **Highlight Punch Words:** Suggest 1–2 emphasis words every 3–5 seconds for color/scale animation.

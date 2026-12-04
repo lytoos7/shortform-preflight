@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,24 +35,90 @@ class TestCaptionReadabilityLint(unittest.TestCase):
         after = lint_captions.lint_cues(fixed)
 
         self.assertGreater(after["score"], before["score"])
-        self.assertEqual(
-            [f for f in after["findings"] if f["rule"] == "timestamp-overlap"],
-            [],
-            "Auto-fixer must remove all timestamp overlaps",
-        )
-        self.assertEqual(
-            [f for f in after["findings"] if f["rule"] == "orphan-word"],
-            [],
-            "Auto-fixer must eliminate orphan words",
-        )
+        self.assertEqual([f for f in after["findings"] if f["rule"] == "timestamp-overlap"], [])
+        self.assertEqual([f for f in after["findings"] if f["rule"] == "orphan-word"], [])
 
     def test_capped_scoring_not_zeroed_by_minor_warnings(self):
         findings = [{"severity": "MEDIUM", "rule": "line-too-wide"} for _ in range(10)]
         score = lint_captions.compute_capped_score(findings, max_score=25)
-        self.assertEqual(score, 22)  # capped at -3 for line-too-wide
+        self.assertEqual(score, 22)
 
 
 class TestSafeZoneLint(unittest.TestCase):
+    def test_rem_em_vh_vw_units_not_misread_as_px(self):
+        """Regression test: bottom: 40rem (640px) and top: 20rem (320px) must PASS cleanly."""
+        zones = check_safezone.load_hud_zones()
+        safe_css = """
+        .safe-box {
+          bottom: 40rem;
+          top: 20rem;
+          right: 15em;
+        }
+        .safe-viewport {
+          bottom: 30vh;
+          right: 22vw;
+        }
+        .safe-tailwind {
+          class: "bottom-[40rem] top-[20rem] right-[20vw]";
+        }
+        """
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "safe.css"
+            p.write_text(safe_css, encoding="utf-8")
+            rep = check_safezone.analyze_code_file(p, zones)
+
+        self.assertEqual(rep["findings"], [], f"Expected zero false positives, got: {rep['findings']}")
+        self.assertEqual(rep["score"], 25)
+
+    def test_unsafe_rem_and_vh_are_caught(self):
+        """Unsafe rem/vh (e.g., bottom: 10rem = 160px, bottom: 10vh = 192px) must be flagged CRITICAL."""
+        zones = check_safezone.load_hud_zones()
+        unsafe_css = """
+        .bad-a { bottom: 10rem; }
+        .bad-b { bottom: 10vh; }
+        .bad-c { top: 5rem; }
+        """
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "unsafe.css"
+            p.write_text(unsafe_css, encoding="utf-8")
+            rep = check_safezone.analyze_code_file(p, zones)
+
+        self.assertEqual(len(rep["findings"]), 3)
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+        self.assertEqual(rep["findings"][1]["severity"], "CRITICAL")
+        self.assertEqual(rep["findings"][2]["severity"], "HIGH")
+
+    def test_canvas_auto_detection_and_scaling(self):
+        """On a 540x960 canvas, bottom: 300px (~31.2%) is SAFE (min 269px), whereas on 1080x1920 it would fail."""
+        zones = check_safezone.load_hud_zones()
+        half_res_tsx = """
+        export const HalfRes = () => (
+          <div style={{ width: 540, height: 960 }}>
+            <p style={{ bottom: 300, top: 160, right: 110 }}>Safe on 540x960</p>
+          </div>
+        );
+        """
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "HalfRes.tsx"
+            p.write_text(half_res_tsx, encoding="utf-8")
+            rep = check_safezone.analyze_code_file(p, zones)
+
+        self.assertEqual(rep["canvas"], "540x960")
+        self.assertEqual(rep["canvas_source"], "auto-detected")
+        self.assertEqual(rep["findings"], [])
+
+    def test_svg_viewbox_auto_scaling(self):
+        zones = check_safezone.load_hud_zones()
+        svg = '<svg viewBox="0 0 360 640"><text y="400">Safe</text><text y="580">Unsafe</text></svg>'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "card.svg"
+            p.write_text(svg, encoding="utf-8")
+            rep = check_safezone.analyze_code_file(p, zones)
+
+        self.assertEqual(rep["canvas"], "360x640")
+        self.assertEqual(len(rep["findings"]), 1)
+        self.assertEqual(rep["findings"][0]["zone"], "bottom_hud_zone")
+
     def test_code_detects_px_percent_tailwind_and_ignores_comments(self):
         zones = check_safezone.load_hud_zones()
         sample_tsx = """
@@ -76,47 +143,12 @@ class TestSafeZoneLint(unittest.TestCase):
         self.assertIn("bottom_hud_zone", zones_hit)
         self.assertEqual(len(rep["findings"]), 4)
 
-    def test_css_rem_em_units_not_misread_as_px(self):
-        zones = check_safezone.load_hud_zones()
-        css = ".a { bottom: 600px; }\n.b { bottom: 40rem; }\n.c { top: 20rem; }\n.d { bottom: 2rem; }\n"
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "units.css"
-            p.write_text(css, encoding="utf-8")
-            rep = check_safezone.analyze_code_file(p, zones)
-        details = [f["detail"] for f in rep["findings"]]
-        # 600px, 40rem (=640px) and 20rem (=320px) are all outside the HUD zones
-        self.assertEqual(len(rep["findings"]), 1)
-        # Only 2rem (=32px) collides, and it must be reported as ~32px, not ~2px
-        self.assertIn("bottom: 2rem", details[0])
-        self.assertIn("~32px", details[0])
-
-    def test_code_mode_scales_px_to_declared_canvas(self):
-        zones = check_safezone.load_hud_zones()
-        tsx = """
-        export const Small = () => (
-          <div style={{ width: 720, height: 1280, position: "relative" }}>
-            <footer style={{ position: "absolute", bottom: 400 }}>Safe on this canvas</footer>
-            <div style={{ position: "absolute", bottom: 300 }}>Collides</div>
-          </div>
-        );
-        """
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "Small.tsx"
-            p.write_text(tsx, encoding="utf-8")
-            rep = check_safezone.analyze_code_file(p, zones)
-        self.assertEqual(rep["canvas_detected"], "720x1280")
-        # 400px on a 1280-high canvas = 600px on the 1920 reference (safe);
-        # 300px = 450px on the reference (inside the 538px bottom margin)
-        self.assertEqual(len(rep["findings"]), 1)
-        self.assertIn("bottom: 300", rep["findings"][0]["detail"])
-
-    def test_clean_image_passes_and_busy_low_contrast_noise_not_flagged(self):
+    def test_clean_image_passes(self):
         if not check_safezone.HAS_PIL:
             self.skipTest("Pillow not installed")
         from PIL import Image, ImageDraw
         zones = check_safezone.load_hud_zones()
         with tempfile.TemporaryDirectory() as td:
-            # Clean frame with text strictly inside universal safe box
             p = Path(td) / "clean.png"
             img = Image.new("RGB", (1080, 1920), (20, 24, 34))
             draw = ImageDraw.Draw(img)
@@ -125,9 +157,10 @@ class TestSafeZoneLint(unittest.TestCase):
             rep = check_safezone.analyze_image_pil(p, zones)
             self.assertEqual(rep["score"], 25)
             self.assertEqual(rep["findings"], [])
+            self.assertEqual(rep["detection_method"], "edge-contrast-heuristic")
 
 
-class TestRetentionParsers(unittest.TestCase):
+class TestRetentionParsersAndTargets(unittest.TestCase):
     def test_ffmpeg_ebur128_and_silence_parsers(self):
         mock_stderr = """
         [silencedetect @ 0x1] silence_start: 0.000
@@ -149,6 +182,13 @@ class TestRetentionParsers(unittest.TestCase):
         self.assertAlmostEqual(lufs, -21.4, places=1)
         self.assertAlmostEqual(tp, -0.1, places=1)
 
+    def test_configurable_true_peak_target(self):
+        # -1.1 dBFS exceeds -1.5 dBTP ceiling (default), but passes -1.0 dBTP ceiling
+        f_strict = audit_retention.evaluate_audio_loudness(-14.0, -1.1, target_lufs=-14.0, target_tp=-1.5)
+        f_relaxed = audit_retention.evaluate_audio_loudness(-14.0, -1.1, target_lufs=-14.0, target_tp=-1.0)
+        self.assertEqual([f["rule"] for f in f_strict], ["audio-clipping-risk"])
+        self.assertEqual(f_relaxed, [])
+
     def test_scene_cuts_parser(self):
         mock_stderr = "[Parsed_showinfo_1] n:0 pts:100 pts_time:2.500\n[Parsed_showinfo_1] n:1 pts:200 pts_time:6.250\n"
         cuts = audit_retention.parse_scene_cuts_output(mock_stderr, 10.0)
@@ -157,7 +197,6 @@ class TestRetentionParsers(unittest.TestCase):
 
 class TestSeamlessLoopEngineer(unittest.TestCase):
     def test_rgb_catches_color_jump_with_similar_luminance(self):
-        # Pure green-ish vs pure red/blue with closely matched luminance (~76/255)
         px_red = bytes([255, 0, 0]) * (64 * 64)
         px_blue_green = bytes([0, 128, 12]) * (64 * 64)
         metrics = check_loop.compute_rgb_seam_metrics(px_red, px_blue_green)
@@ -166,7 +205,6 @@ class TestSeamlessLoopEngineer(unittest.TestCase):
 
     def test_pcm_edge_silence_measurement(self):
         sr = 16000
-        # 0.30s silence + 0.50s loud sine wave
         silence = [0] * int(sr * 0.30)
         tone = [int(12000 * math.sin(2 * math.pi * 440 * i / sr)) for i in range(int(sr * 0.50))]
         samples = silence + tone
@@ -175,27 +213,15 @@ class TestSeamlessLoopEngineer(unittest.TestCase):
         self.assertGreaterEqual(head_sil, 0.28)
         self.assertGreater(rms, 0.1)
 
-
-class TestLoopErrorContract(unittest.TestCase):
-    def test_missing_ffmpeg_yields_error_key_not_zero_score(self):
-        import os
-        with tempfile.TemporaryDirectory() as td:
-            fake_video = Path(td) / "clip.mp4"
-            fake_video.write_bytes(b"not a real video")
-            env = dict(os.environ)
-            env["PATH"] = ""  # ffmpeg/ffprobe unfindable
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "skills/seamless-loop-engineer/scripts/check_loop.py"),
-                    "--video", str(fake_video),
-                    "--json",
-                ],
-                capture_output=True, text=True, env=env,
-            )
-        data = json.loads(proc.stdout)
-        self.assertIn("error", data)
-        self.assertIn("warning", data)
+    def test_missing_ffmpeg_video_only_emits_error_for_clean_skip(self):
+        """Regression test: video-only loop audit without FFmpeg must return 'error', not score 0/20."""
+        with mock.patch.object(check_loop.shutil, "which", return_value=None):
+            with tempfile.TemporaryDirectory() as td:
+                dummy_mp4 = Path(td) / "dummy.mp4"
+                dummy_mp4.write_bytes(b"")
+                rep = check_loop.build_loop_report(video_path=dummy_mp4, script_path=None)
+        self.assertIn("error", rep)
+        self.assertNotIn("warning", rep)
 
 
 class TestOrchestratorScoring(unittest.TestCase):
@@ -223,6 +249,7 @@ class TestOrchestratorScoring(unittest.TestCase):
         self.assertEqual(possible, 100)
         self.assertGreaterEqual(data["overall_score"], 0)
         self.assertLessEqual(data["overall_score"], 100)
+        self.assertEqual(data["version"], "1.3.0")
 
 
 if __name__ == "__main__":

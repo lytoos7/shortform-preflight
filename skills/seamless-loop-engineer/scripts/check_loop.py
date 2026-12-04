@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
 """
-seamless-loop-engineer (v1.1): Audits end-to-start visual/audio loop seams via
-ffmpeg and checks scripts/subtitles for narrative loop bridges vs outro cliches.
-
-Upgrades in v1.1:
-- True RGB24 color delta + luminance delta (catches hue snaps like red->blue).
-- Exact leading & trailing silence duration measurement on PCM audio buffers.
-- Generates both simple trim+micro-fade and true seamless audio acrossfade commands.
-
-Upgrades in v1.2:
-- When ffmpeg/ffprobe are missing and no script was supplied, the JSON report now
-  carries a machine-readable "error" key (in addition to "warning"), so
-  orchestrators skip this pillar instead of counting a tooling-caused 0/20.
+seamless-loop-engineer (v1.3.0): Audits end-to-start visual/audio loop seams via
+ffmpeg (RGB24 color + luminance delta, head/tail PCM silence, RMS jump) and checks
+scripts/subtitles for narrative loop bridges vs outro cliches.
 """
 
 import argparse
@@ -67,7 +58,12 @@ def compute_rgb_seam_metrics(rgb_first: bytes, rgb_last: bytes) -> dict:
     }
 
 
-def measure_pcm_edge_silence(pcm_bytes: bytes, sample_rate: int = 16000, from_end: bool = False, threshold: float = 0.012) -> tuple[float, float]:
+def measure_pcm_edge_silence(
+    pcm_bytes: bytes,
+    sample_rate: int = 16000,
+    from_end: bool = False,
+    threshold: float = 0.012,
+) -> tuple[float, float]:
     """Return (silence_duration_s, overall_rms) from 16-bit signed mono PCM bytes."""
     n = len(pcm_bytes) // 2
     if n < 160:
@@ -75,7 +71,7 @@ def measure_pcm_edge_silence(pcm_bytes: bytes, sample_rate: int = 16000, from_en
     samples = struct.unpack(f"<{n}h", pcm_bytes[:n * 2])
     overall_rms = math.sqrt(sum(s * s for s in samples) / n) / 32768.0
 
-    win = max(1, int(sample_rate * 0.02))  # 20ms windows
+    win = max(1, int(sample_rate * 0.02))
     windows = []
     for start in range(0, n, win):
         chunk = samples[start:start + win]
@@ -170,7 +166,6 @@ def audit_video_seam(video_path: Path) -> dict:
     findings = []
     metrics: dict = {"duration_s": round(duration, 2)}
 
-    # 1. RGB24 visual delta between frame 0 and final frame (64x64x3 = 12288 bytes)
     p_first = subprocess.run(
         [ffmpeg, "-v", "error", "-i", str(video_path), "-frames:v", "1", "-vf", "scale=64:64,format=rgb24", "-f", "rawvideo", "pipe:1"],
         capture_output=True,
@@ -201,7 +196,6 @@ def audit_video_seam(video_path: Path) -> dict:
                 "fix": "Add a subtle 0.10s cross-dissolve or matching background plate for an invisible loop.",
             })
 
-    # 2. Audio head & tail silence + RMS edge check (1.0s head and 1.0s tail)
     p_head = subprocess.run(
         [ffmpeg, "-v", "error", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-t", "1.0", "-f", "s16le", "pipe:1"],
         capture_output=True,
@@ -255,44 +249,41 @@ def audit_video_seam(video_path: Path) -> dict:
     return {"findings": findings, "metrics": metrics, "ffmpeg_fix": ffmpeg_fix}
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Audit short-form loop transitions (video seam and/or script bridge).")
-    parser.add_argument("--video", help="Path to video file (.mp4/.mov)")
-    parser.add_argument("--script", help="Path to .srt or .txt script")
-    parser.add_argument("--json", action="store_true", help="Output JSON report")
-    args = parser.parse_args()
-
-    if not args.video and not args.script:
-        parser.error("Provide --video and/or --script.")
-
+def build_loop_report(video_path: Path | None = None, script_path: Path | None = None) -> dict:
     findings = []
     metrics = {}
     seam_preview = None
     ffmpeg_fix = None
-    error = None
+    video_error = None
 
-    if args.video:
-        vp = Path(args.video)
-        if not vp.exists():
-            print(f"Error: File not found: {vp}", file=sys.stderr)
-            sys.exit(2)
-        vres = audit_video_seam(vp)
-        error = vres.get("error")
+    if video_path is not None:
+        vres = audit_video_seam(video_path)
+        video_error = vres.get("error")
         findings.extend(vres.get("findings", []))
         metrics.update(vres.get("metrics", {}))
         ffmpeg_fix = vres.get("ffmpeg_fix")
 
-    if args.script:
-        sp = Path(args.script)
-        if not sp.exists():
-            print(f"Error: File not found: {sp}", file=sys.stderr)
-            sys.exit(2)
-        sres = audit_script_loop(sp)
+    if script_path is not None:
+        sres = audit_script_loop(script_path)
         findings.extend(sres.get("findings", []))
         seam_preview = sres.get("seam_preview")
 
+    # If ONLY video was requested and video inspection failed (e.g., FFmpeg missing),
+    # emit "error" so the orchestrator cleanly skips this pillar instead of scoring 0/20.
+    if video_error and script_path is None:
+        return {
+            "module": "seamless-loop-engineer",
+            "score": 0,
+            "max_score": 20,
+            "error": video_error,
+            "metrics": metrics,
+            "seam_preview": None,
+            "findings": [],
+            "ffmpeg_fix": None,
+        }
+
     penalties = {"CRITICAL": 9, "HIGH": 6, "MEDIUM": 3}
-    score = 0 if (error and not args.script) else max(0, 20 - sum(penalties.get(f["severity"], 3) for f in findings))
+    score = max(0, 20 - sum(penalties.get(f["severity"], 3) for f in findings))
 
     report = {
         "module": "seamless-loop-engineer",
@@ -303,31 +294,56 @@ def main():
         "findings": findings,
         "ffmpeg_fix": ffmpeg_fix,
     }
-    if error:
-        report["warning"] = error
-        if not args.script:
-            report["error"] = error
+    if video_error:
+        report["warning"] = f"Video seam skipped ({video_error}); scored using script bridge check only."
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Audit short-form loop transitions (video seam and/or script bridge).")
+    parser.add_argument("--video", help="Path to video file (.mp4/.mov)")
+    parser.add_argument("--script", help="Path to .srt or .txt script")
+    parser.add_argument("--json", action="store_true", help="Output JSON report")
+    args = parser.parse_args()
+
+    if not args.video and not args.script:
+        parser.error("Provide --video and/or --script.")
+
+    vp = Path(args.video) if args.video else None
+    sp = Path(args.script) if args.script else None
+
+    if vp and not vp.exists():
+        print(f"Error: File not found: {vp}", file=sys.stderr)
+        sys.exit(2)
+    if sp and not sp.exists():
+        print(f"Error: File not found: {sp}", file=sys.stderr)
+        sys.exit(2)
+
+    report = build_loop_report(video_path=vp, script_path=sp)
 
     if args.json:
         print(json.dumps(report, indent=2))
         return
 
     print(f"# Seamless Loop Engineer — Score: {report['score']}/{report['max_score']}")
-    if error:
-        print(f"Note: {error}")
-    if seam_preview:
-        print(f"Narrative Seam: {seam_preview}")
-    if metrics:
-        print(f"Video Metrics: {json.dumps(metrics)}")
-    if not findings:
+    if "error" in report:
+        print(f"Error: {report['error']}")
+        sys.exit(1)
+    if "warning" in report:
+        print(f"Note: {report['warning']}")
+    if report.get("seam_preview"):
+        print(f"Narrative Seam: {report['seam_preview']}")
+    if report.get("metrics"):
+        print(f"Video Metrics: {json.dumps(report['metrics'])}")
+    if not report["findings"]:
         print("Loop transition looks clean and continuous.")
     else:
-        for i, f in enumerate(findings, start=1):
+        for i, f in enumerate(report["findings"], start=1):
             print(f"\n{i}. [{f['severity']}] `{f['rule']}`")
             print(f"   - Why: {f['detail']}")
             print(f"   - Fix: {f['fix']}")
-    if ffmpeg_fix:
-        print(f"\nRecommended FFmpeg Loop Trim & Micro-Fade:\n```bash\n{ffmpeg_fix}\n```")
+    if report.get("ffmpeg_fix"):
+        print(f"\nRecommended FFmpeg Loop Trim & Micro-Fade:\n```bash\n{report['ffmpeg_fix']}\n```")
 
 
 if __name__ == "__main__":

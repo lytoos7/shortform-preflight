@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """
-retention-drop-forensics (v1.1): Audits short-form videos (.mp4/.mov) via
+retention-drop-forensics (v1.3.0): Audits short-form videos (.mp4/.mov) via
 ffmpeg/ffprobe for hook dead air, mid-video silence gaps, style-aware visual
-stagnation, and audio loudness (-14 LUFS). Also supports pre-render script audits.
-
-Upgrades in v1.1:
-- Style presets (--style talking-head | documentary | fast-cut) for visual pacing.
-- Resilient FFmpeg 5/6/7 output parsers (separately unit-testable).
-- Capped per-rule scoring + optional mid-video silence-trim FFmpeg command.
+stagnation, and audio loudness/true-peak targets. Also supports pre-render
+pacing audits on .srt/.txt scripts.
 """
 
 import argparse
@@ -39,7 +35,7 @@ RULE_CAPS = {
 
 
 def compute_capped_score(findings: list[dict], max_score: int = 30) -> int:
-    weights = {"CRITICAL": 9, "HIGH": 4.5, "MEDIUM": 2.0}
+    weights = {"CRITICAL": 9.0, "HIGH": 4.5, "MEDIUM": 2.0}
     per_rule: dict[str, float] = {}
     for f in findings:
         r = f["rule"]
@@ -73,7 +69,6 @@ def parse_ebur128_output(stderr_text: str) -> tuple[float | None, float | None]:
     lufs_i = None
     true_peak = None
 
-    # Prefer the final Summary block when present
     summary_idx = stderr_text.rfind("Summary:")
     search_block = stderr_text[summary_idx:] if summary_idx != -1 else stderr_text
 
@@ -83,7 +78,6 @@ def parse_ebur128_output(stderr_text: str) -> tuple[float | None, float | None]:
     if m_i:
         lufs_i = float(m_i[-1])
 
-    # FFmpeg 6/7 prints "Peak: -1.2 dBFS" under "True peak:"
     m_tp = re.findall(r"(?:True\s*peak[\s\S]{0,40}?)?Peak:\s*(-?[0-9.]+)\s*dBFS", search_block)
     if not m_tp:
         m_tp = re.findall(r"TP:\s*(-?[0-9.]+)\s*dBFS", stderr_text)
@@ -98,6 +92,48 @@ def parse_scene_cuts_output(stderr_text: str, duration: float) -> list[float]:
     pts = [float(x) for x in re.findall(r"pts_time:\s*([0-9.]+)", stderr_text)]
     cuts = [0.0] + [t for t in pts if 0.0 < t < duration] + ([duration] if duration > 0 else [])
     return sorted(set(cuts))
+
+
+def evaluate_audio_loudness(
+    lufs_i: float | None,
+    true_peak: float | None,
+    target_lufs: float = -14.0,
+    target_tp: float = -1.5,
+) -> list[dict]:
+    """Evaluate integrated loudness and true peak against configurable mastering targets."""
+    findings = []
+    quiet_floor = target_lufs - 4.0
+    hot_ceiling = target_lufs + 3.5
+
+    if lufs_i is not None:
+        if lufs_i < quiet_floor:
+            findings.append({
+                "severity": "HIGH",
+                "rule": "audio-too-quiet",
+                "timestamp": "full video",
+                "detail": f"Integrated loudness is {lufs_i:.1f} LUFS (target {target_lufs:.1f} LUFS; quiet below {quiet_floor:.1f} LUFS).",
+                "fix": f"Normalize with `loudnorm=I={target_lufs:.1f}:TP={target_tp:.1f}:LRA=11`.",
+            })
+        elif lufs_i > hot_ceiling:
+            findings.append({
+                "severity": "MEDIUM",
+                "rule": "audio-over-compressed",
+                "timestamp": "full video",
+                "detail": f"Integrated loudness is {lufs_i:.1f} LUFS (hotter than {target_lufs:.1f} LUFS target; platform may attenuate).",
+                "fix": f"Normalize to `{target_lufs:.1f} LUFS` with `{target_tp:.1f} dBTP` ceiling.",
+            })
+
+    if true_peak is not None and true_peak > target_tp + 0.2:
+        sev = "HIGH" if true_peak > -0.3 else "MEDIUM"
+        findings.append({
+            "severity": sev,
+            "rule": "audio-clipping-risk",
+            "timestamp": "full video",
+            "detail": f"Audio true peak reaches {true_peak:.1f} dBFS (exceeds target ceiling {target_tp:.1f} dBTP).",
+            "fix": f"Apply limiter/loudnorm with `TP={target_tp:.1f}` to prevent AAC inter-sample clipping.",
+        })
+
+    return findings
 
 
 def parse_srt_blocks(text: str) -> list[tuple[float, float, str]]:
@@ -216,6 +252,8 @@ def audit_script_pacing(script_path: Path) -> dict:
 def audit_video(
     video_path: Path,
     style: str = "documentary",
+    target_lufs: float = -14.0,
+    target_tp: float = -1.5,
     silence_db: float = -35.0,
     min_silence: float = 0.65,
     max_static_s: float | None = None,
@@ -272,7 +310,7 @@ def audit_video(
                 "severity": "CRITICAL",
                 "rule": "hook-dead-air",
                 "timestamp": f"0.00s - {dead:.2f}s",
-                "detail": f"Leading silence of {dead:.2f}s at the hook causes immediate viewer drop-off.",
+                "detail": f"Leading silence of {dead:.2f}s at the hook delays audio engagement.",
                 "fix": f"Trim the first {trim_start:.2f}s (`-ss {trim_start:.2f}`).",
             })
 
@@ -286,38 +324,14 @@ def audit_video(
                 "fix": "Tighten jump-cut or bridge with subtle SFX/music riser.",
             })
 
-        if lufs_i is not None:
-            if lufs_i < -18.0:
-                findings.append({
-                    "severity": "HIGH",
-                    "rule": "audio-too-quiet",
-                    "timestamp": "full video",
-                    "detail": f"Integrated loudness is {lufs_i:.1f} LUFS (target -14.0 LUFS).",
-                    "fix": "Normalize with `loudnorm=I=-14:TP=-1.0:LRA=11`.",
-                })
-            elif lufs_i > -10.5:
-                findings.append({
-                    "severity": "MEDIUM",
-                    "rule": "audio-over-compressed",
-                    "timestamp": "full video",
-                    "detail": f"Integrated loudness is {lufs_i:.1f} LUFS (hotter than -14 LUFS; platform will attenuate).",
-                    "fix": "Normalize to `-14 LUFS` with `-1.0 dBTP` ceiling.",
-                })
-        if true_peak is not None and true_peak > -0.3:
-            findings.append({
-                "severity": "HIGH",
-                "rule": "audio-clipping-risk",
-                "timestamp": "full video",
-                "detail": f"Audio true peak reaches {true_peak:.1f} dBFS (keep <= -1.0 dBTP).",
-                "fix": "Apply limiter/loudnorm with `TP=-1.0`.",
-            })
+        findings.extend(evaluate_audio_loudness(lufs_i, true_peak, target_lufs=target_lufs, target_tp=target_tp))
     else:
         findings.append({
             "severity": "CRITICAL",
             "rule": "missing-audio-track",
             "timestamp": "full video",
             "detail": "Video has no audio stream.",
-            "fix": "Add voiceover, sound design, or music track normalized to -14 LUFS.",
+            "fix": f"Add voiceover, sound design, or music track normalized to {target_lufs:.1f} LUFS / {target_tp:.1f} dBTP.",
         })
 
     proc_v = subprocess.run(
@@ -344,15 +358,15 @@ def audit_video(
     ffmpeg_fix = (
         f"ffmpeg -y {trim_flag}-i \"{video_path}\" "
         f"-c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p "
-        f"-af \"loudnorm=I=-14:TP=-1.0:LRA=11\" -c:a aac -b:a 192k -movflags +faststart \"{out_name}\""
+        f"-af \"loudnorm=I={target_lufs:.1f}:TP={target_tp:.1f}:LRA=11\" -c:a aac -b:a 192k -movflags +faststart \"{out_name}\""
     )
     ffmpeg_silence_fix = None
     if mid_silences:
         ffmpeg_silence_fix = (
-            f"# Optional: strip mid-video audio pauses (note: re-generate SRT after trimming audio)\n"
+            f"# Optional: strip mid-video audio pauses (re-generate SRT after trimming audio)\n"
             f"ffmpeg -y -i \"{video_path}\" "
             f"-af \"silenceremove=stop_periods=-1:stop_duration={min_silence}:stop_threshold={silence_db}dB,"
-            f"loudnorm=I=-14:TP=-1.0:LRA=11\" \"{video_path.stem}_tight_audio.wav\""
+            f"loudnorm=I={target_lufs:.1f}:TP={target_tp:.1f}:LRA=11\" \"{video_path.stem}_tight_audio.wav\""
         )
 
     score = compute_capped_score(findings, max_score=30)
@@ -361,6 +375,7 @@ def audit_video(
         "module": "retention-drop-forensics",
         "mode": "video",
         "style": style,
+        "targets": {"lufs": target_lufs, "true_peak_dbtp": target_tp},
         "input": str(video_path),
         "score": score,
         "max_score": 30,
@@ -379,11 +394,13 @@ def audit_video(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Audit Reels/Shorts/TikTok videos or scripts for technical retention killers.")
+    parser = argparse.ArgumentParser(description="Audit Reels/Shorts/TikTok videos or scripts for technical retention risks.")
     parser.add_argument("video", nargs="?", help="Path to video file (.mp4/.mov/.mkv)")
     parser.add_argument("--script", help="Path to .srt or .txt script for pre-render pacing audit")
     parser.add_argument("--style", choices=["talking-head", "documentary", "fast-cut"], default="documentary",
                         help="Pacing style preset for visual stagnation checks (default: documentary)")
+    parser.add_argument("--target-lufs", type=float, default=-14.0, help="Target integrated loudness in LUFS (default: -14.0)")
+    parser.add_argument("--target-tp", type=float, default=-1.5, help="Target true peak ceiling in dBTP (default: -1.5)")
     parser.add_argument("--max-static", type=float, default=None, help="Override max seconds without visual change")
     parser.add_argument("--scene-threshold", type=float, default=None, help="Override FFmpeg scene change threshold (0.05-0.40)")
     parser.add_argument("--json", action="store_true", help="Output JSON report")
@@ -397,7 +414,14 @@ def main():
         if not vpath.exists():
             print(f"Error: File not found: {vpath}", file=sys.stderr)
             sys.exit(2)
-        report = audit_video(vpath, style=args.style, max_static_s=args.max_static, scene_threshold=args.scene_threshold)
+        report = audit_video(
+            vpath,
+            style=args.style,
+            target_lufs=args.target_lufs,
+            target_tp=args.target_tp,
+            max_static_s=args.max_static,
+            scene_threshold=args.scene_threshold,
+        )
     else:
         spath = Path(args.script)
         if not spath.exists():

@@ -1,9 +1,9 @@
-# 🎬 Shortform Preflight v1.2 (5-in-1 Agent Skills Suite)
+# 🎬 Shortform Preflight (`v1.3.0`)
 
-> **Google Lighthouse for Instagram Reels, YouTube Shorts, and TikTok.**  
-> Audit 9:16 vertical videos, frame layouts, subtitles, and seamless loops **before** you hit publish.
+> **Deterministic pre-upload technical QA linter for Instagram Reels, YouTube Shorts, and TikTok.**  
+> Audit 9:16 layouts, subtitle readability, silence/loudness targets, and loop seams locally before you publish.
 
-Built on the open `SKILL.md` Agent Skills standard so it works seamlessly across **Gemini**, **Claude (Claude Code & Claude.ai)**, and **Muse AI**—backed by deterministic local Python & FFmpeg scripts (zero paid API keys required).
+Packaged as a **5-in-1 modular skill suite** following the open `SKILL.md` format (YAML frontmatter + Markdown instructions + local Python/FFmpeg scripts), designed for compatibility with `SKILL.md`-compliant agents such as **Gemini**, **Claude**, and **Muse AI** — or standalone via CLI.
 
 ![Shortform Safe-Zone Overlay Preview](examples/assets/demo_safezone_preview.png)
 
@@ -11,50 +11,55 @@ Built on the open `SKILL.md` Agent Skills standard so it works seamlessly across
 
 ## Included Skills (5-in-1 Modular Suite)
 
-| Skill | Weight | What It Catches & Fixes |
+| Skill | Weight | What It Checks & Repairs |
 |---|---:|---|
-| **`shortform-preflight`** | **Orchestrator (100 pts)** | Runs all 4 auditors together, blends visual + code Safe-Zone without double-counting, and outputs a 0–100 Publish Scorecard + `--doctor` diagnostics. |
-| **`shortform-safezone-lint`** | **25 pts** | Background-aware HUD collision detection across Reels, Shorts, and TikTok (`.mp4` multi-frame sampling, `.png/.jpg` + annotated overlay PNG, and `.tsx`/Tailwind/`%`/CSS/SVG code). |
-| **`retention-drop-forensics`** | **30 pts** | Hook dead air (`0–1s`), mid-video silence gaps, style-aware visual stagnation (`talking-head`, `documentary`, `fast-cut`), and `-14 LUFS` / `-1.0 dBTP` loudness compliance. |
-| **`caption-readability-lint`** | **25 pts** | High CPS (`>18`), flash captions (`<0.45s`), overlaps, dense blocks, and orphan words in `.srt`, `.ass`, and Whisper `.json` — with silent gap-extension & semantic `--fix`. |
-| **`seamless-loop-engineer`** | **20 pts** | True RGB color + luminance seam jump detection, tail/head silence gap measurement, audio click risk, and loop-breaking outro clichés. |
+| **`shortform-preflight`** | **Orchestrator (100 pts)** | Runs all 4 auditors together, blends visual + code Safe-Zone into one 25-pt pillar, skips pillars cleanly if optional binaries are absent, and includes `--doctor`. |
+| **`shortform-safezone-lint`** | **25 pts** | Checks 9:16 HUD overlays across Reels, Shorts, and TikTok via image/video edge-contrast heuristics (plus annotated PNG overlay) and exact code analysis (`px`, `%`, `rem`, `em`, `vh`, `vw`, Tailwind CSS, SVG) with automatic canvas scaling. |
+| **`retention-drop-forensics`** | **30 pts** | Detects hook dead air (`0–1s`), mid-video silence gaps, style-aware visual stagnation (`talking-head`, `documentary`, `fast-cut`), and loudness/true-peak compliance (configurable `--target-lufs -14.0`, `--target-tp -1.5`). |
+| **`caption-readability-lint`** | **25 pts** | Zero-dependency linter for `.srt`, `.ass`, and Whisper `.json` checking CPS, flash captions, overlaps, dense blocks, and orphan words — with silent gap-extension and semantic `--fix`. |
+| **`seamless-loop-engineer`** | **20 pts** | Measures RGB24 color + luminance jump across end/start frames, PCM head/tail silence gaps, audio pop risks, and script outro clichés. |
 
 ---
 
-## Quick Install
+## Installation
 
-### Via Skills CLI (Cross-Agent)
+### 1. Clone Locally
 ```bash
-npx skills add lytoos7/shortform-preflight
+git clone https://github.com/YOUR_ORG_OR_USER/shortform-preflight.git
+cd shortform-preflight
 ```
 
-### Manual Installation
-Copy the folders inside `skills/` into your agent's skill directory:
+### 2. Copy Skills into Your Agent Directory
+Copy the 5 folders inside `skills/` into your agent's skill path:
 - **Gemini / Gemini CLI:** `.gemini/skills/` (project) or `~/.gemini/skills/` (global)
 - **Claude Code:** `.claude/skills/` (project) or `~/.claude/skills/` (global)
 - **Muse AI / Open Agent Standard:** `.agents/skills/`
 
-### Optional Dependencies
-```bash
-pip install -r requirements.txt   # Installs Pillow for image/overlay checks
-```
-*(Install `ffmpeg` & `ffprobe` on your system PATH to enable `.mp4`/`.mov` auditing.)*
+*(Once published to your own GitHub repository, users can also install via `npx skills add lytoos7/shortform-preflight`.)*
+
+### 3. Optional Dependencies
+- **Python 3.10+** — required (standard library only for caption linting, template code auditing, and pre-render script pacing).
+- **Pillow** — optional, required for image/video safe-zone frame analysis and PNG overlay export:
+  ```bash
+  pip install -r requirements.txt
+  ```
+- **FFmpeg & FFprobe** — optional, required for `.mp4`/`.mov` auditing and repair commands.
 
 ---
 
-## Try It Locally in 10 Seconds
+## Quick Start
 
-### 1. Check your environment
+### Check your environment
 ```bash
 python3 skills/shortform-preflight/scripts/run_preflight.py --doctor
 ```
 
-### 2. Run the unit test suite
+### Run the automated unit test suite
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-### 3. Run the full 4-Pillar Preflight Scorecard on demo assets
+### Run a full pre-upload audit on demo fixtures
 ```bash
 python3 examples/generate_demo_assets.py
 
@@ -66,36 +71,40 @@ python3 skills/shortform-preflight/scripts/run_preflight.py \
   --fix-captions examples/sample-captions-fixed.srt
 ```
 
-### 4. Audit a rendered `.mp4` video before uploading
+### Audit a rendered `.mp4` video
 ```bash
 python3 skills/shortform-preflight/scripts/run_preflight.py \
   --video final_reel.mp4 \
   --captions final_reel.srt \
   --style documentary \
+  --target-lufs -14.0 \
+  --target-tp -1.5 \
   --sensitivity medium \
   --overlay safezone_check.png
 ```
 
 ---
 
-## Example Prompts (Gemini, Claude, Muse AI)
+## Scope, Heuristics & Limitations
 
-- *"Run `shortform-preflight` on `final_reel.mp4` and `subs.srt` using `documentary` pacing style."*
-- *"Use `shortform-safezone-lint` on my Remotion + Tailwind template `src/Video.tsx` and fix every HUD collision."*
+This project is a **technical pre-flight linter**, not a predictive algorithm simulator or retention guarantee:
+
+- **Visual Safe-Zone Uses Edge-Contrast Heuristics (Not OCR):** Image and video frame checks detect high-contrast edge density in HUD danger zones without heavy ML/OCR models. Detailed/high-contrast backgrounds (foliage, patterned clothing, crowds) can trigger false positives, while very low-contrast text may pass unnoticed. Use `--sensitivity low` for busy footage, visually inspect the exported `--overlay` PNG, or pair with `--code` mode for exact coordinate verification.
+- **HUD Coordinates Evolve Over Time:** Platform UI zones in `skills/shortform-safezone-lint/references/hud-zones.json` carry a `last_verified` date (`2026-12-04`) and mobile viewport baseline. Reels, Shorts, and TikTok update chrome geometry periodically; override with `--zones custom.json` if needed.
+- **Configurable Industry Heuristics:** Thresholds such as `18 CPS`, `3.5s` static stretch, `-14.0 LUFS`, and `-1.5 dBTP` are hand-tuned broadcast/short-form defaults rather than empirically fitted retention curves. Adjust them via CLI flags (`--max-cps`, `--style`, `--target-lufs`, `--target-tp`, `--canvas`) to match your production pipeline.
+- **Cross-Agent Compatibility:** All 5 skills follow the open `SKILL.md` format (YAML frontmatter + Markdown instructions + local scripts). Runtime tool invocation behavior depends on each host agent's shell/file permissions.
+
+---
+
+## Example Prompts
+
+- *"Run `shortform-preflight` on `final_reel.mp4` and `subs.srt` using `documentary` pacing and `-1.5 dBTP` ceiling."*
+- *"Use `shortform-safezone-lint` on `src/Video.tsx` (canvas `1080x1920`) and fix every HUD collision."*
 - *"Lint and auto-fix `captions.srt` with `caption-readability-lint` using gap-extension to lower CPS."*
 - *"Use `seamless-loop-engineer` to audit the loop seam and rewrite my closing line into a narrative bridge."*
 
 ---
 
-## Detection Limits & Validation Status
+## Changelog & License
 
-- **Safe-zone visual detection is a heuristic.** It measures edge density and local contrast inside HUD danger zones; it cannot tell text from a bright patterned shirt. False positives on busy footage and misses on pale low-contrast text are both possible. The `--sensitivity` presets and the background-texture guard reduce, but do not eliminate, this.
-- **HUD zone coordinates are dated approximations** of the Reels, Shorts, and TikTok player UI (see `metadata` in `skills/shortform-safezone-lint/references/hud-zones.json`). Platform UIs change; re-verify before relying on exact boundaries.
-- **Verified so far:** the bundled unit tests, the demo assets in `examples/` (which plant known collisions, caption faults, and an outro cliche), and synthetic videos with measured defects (leading silence, low loudness, static frames, loop-seam gaps). The thresholds are hand-tuned constants; the suite has **not** yet been validated against a corpus of real published Reels/Shorts/TikToks with known retention outcomes.
-- **Compatibility:** the skills follow the open `SKILL.md` format and are discovered by the Skills CLI; behavior inside each agent product can still differ.
-
----
-
-## License
-
-MIT
+See [CHANGELOG.md](CHANGELOG.md) for release notes. Licensed under the [MIT License](LICENSE).

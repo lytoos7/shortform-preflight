@@ -1,12 +1,7 @@
 #!/usr/bin/env python3
 """
-shortform-preflight (v1.2): Unified 4-pillar pre-upload auditor (strictly 0-100)
+shortform-preflight (v1.3.0): Unified 4-pillar pre-upload auditor (strictly 0-100)
 combining safe-zone, retention/audio, caption readability, and loop smoothness.
-
-Upgrades in v1.1:
-- Eliminates Safe-Zone double-counting: visual + code inputs blend cleanly into ONE 25-pt pillar.
-- Adds --doctor environment diagnostics (Python, Pillow, ffmpeg, ffprobe).
-- Passes through --style and --sensitivity to specialist auditors.
 """
 
 import argparse
@@ -58,7 +53,7 @@ def run_json_script(cmd: list[str]) -> dict:
 
 
 def merge_safezone_reports(visual_res: dict, code_res: dict) -> dict:
-    """Blend visual and code safe-zone audits into a single 25-pt pillar (prevents 50/125 double-counting)."""
+    """Blend visual and code safe-zone audits into a single 25-pt pillar."""
     if "error" in visual_res:
         return code_res
     if "error" in code_res:
@@ -97,8 +92,12 @@ def main():
     parser.add_argument("--script", help="Path to .txt or .srt script (defaults to --captions if omitted)")
     parser.add_argument("--style", choices=["talking-head", "documentary", "fast-cut"], default="documentary",
                         help="Video pacing style preset (default: documentary)")
+    parser.add_argument("--target-lufs", type=float, default=-14.0, help="Target integrated loudness in LUFS (default: -14.0)")
+    parser.add_argument("--target-tp", type=float, default=-1.5, help="Target true peak ceiling in dBTP (default: -1.5)")
     parser.add_argument("--sensitivity", choices=["low", "medium", "high"], default="medium",
-                        help="Safe-zone visual contrast sensitivity (default: medium)")
+                        help="Safe-zone visual edge-contrast sensitivity (default: medium)")
+    parser.add_argument("--canvas", help="Override code-mode canvas size (e.g. 1080x1920 or 540x960)")
+    parser.add_argument("--root-font-size", type=float, default=16.0, help="Root font size in px for rem/em CSS units (default: 16)")
     parser.add_argument("--overlay", help="Output path for annotated visual safe-zone overlay PNG")
     parser.add_argument("--fix-captions", help="Output path for auto-fixed .srt file")
     parser.add_argument("--fail-under", type=int, default=0, help="Exit with code 1 if normalized 0-100 score is below threshold")
@@ -121,14 +120,20 @@ def main():
     py = sys.executable
     pillars = []
 
-    # 1. Safe-Zone Pillar (strictly 25 pts max even when both visual & code are supplied)
+    def build_code_cmd() -> list[str]:
+        cmd = [py, str(SAFEZONE_SCRIPT), args.code, "--root-font-size", str(args.root_font_size), "--json"]
+        if args.canvas:
+            cmd.extend(["--canvas", args.canvas])
+        return cmd
+
+    # 1. Safe-Zone Pillar (strictly 25 pts max)
     visual_target = args.video or args.image
     if visual_target and args.code:
         v_cmd = [py, str(SAFEZONE_SCRIPT), visual_target, "--sensitivity", args.sensitivity, "--json"]
         if args.overlay:
             v_cmd.extend(["--overlay", args.overlay])
         v_res = run_json_script(v_cmd)
-        c_res = run_json_script([py, str(SAFEZONE_SCRIPT), args.code, "--json"])
+        c_res = run_json_script(build_code_cmd())
         pillars.append(("Safe-Zone Integrity", merge_safezone_reports(v_res, c_res)))
     elif visual_target:
         v_cmd = [py, str(SAFEZONE_SCRIPT), visual_target, "--sensitivity", args.sensitivity, "--json"]
@@ -136,12 +141,18 @@ def main():
             v_cmd.extend(["--overlay", args.overlay])
         pillars.append(("Safe-Zone Integrity", run_json_script(v_cmd)))
     elif args.code:
-        pillars.append(("Safe-Zone Integrity", run_json_script([py, str(SAFEZONE_SCRIPT), args.code, "--json"])))
+        pillars.append(("Safe-Zone Integrity", run_json_script(build_code_cmd())))
 
     # 2. Retention & Audio Pillar (30 pts)
     script_source = args.script or args.captions
     if args.video:
-        res = run_json_script([py, str(RETENTION_SCRIPT), args.video, "--style", args.style, "--json"])
+        res = run_json_script([
+            py, str(RETENTION_SCRIPT), args.video,
+            "--style", args.style,
+            "--target-lufs", str(args.target_lufs),
+            "--target-tp", str(args.target_tp),
+            "--json",
+        ])
         pillars.append(("Retention & Audio Health", res))
     elif script_source:
         res = run_json_script([py, str(RETENTION_SCRIPT), "--script", script_source, "--json"])
@@ -165,12 +176,13 @@ def main():
         res = run_json_script(cmd)
         pillars.append(("Loop Smoothness", res))
 
-    earned = sum(p[1].get("score", 0) for p in pillars if "error" not in p[1])
-    possible = sum(p[1].get("max_score", 0) for p in pillars if "error" not in p[1])
+    active_pillars = [(n, d) for n, d in pillars if "error" not in d]
+    earned = sum(d.get("score", 0) for _, d in active_pillars)
+    possible = sum(d.get("max_score", 0) for _, d in active_pillars)
     normalized_score = round((earned / possible) * 100) if possible > 0 else 0
 
     all_findings = []
-    for name, data in pillars:
+    for name, data in active_pillars:
         for f in data.get("findings", []):
             item = dict(f)
             item["pillar"] = name
@@ -180,7 +192,9 @@ def main():
     all_findings.sort(key=lambda x: sev_rank.get(x.get("severity", "MEDIUM"), 9))
 
     critical_count = sum(1 for f in all_findings if f.get("severity") == "CRITICAL")
-    if critical_count > 0 or normalized_score < 60:
+    if possible == 0:
+        verdict = "INCOMPLETE — NO AUDITED PILLARS"
+    elif critical_count > 0 or normalized_score < 60:
         verdict = "BLOCKED — CRITICAL ISSUES"
     elif normalized_score < 85:
         verdict = "FIX WARNINGS FIRST"
@@ -188,6 +202,7 @@ def main():
         verdict = "READY TO PUBLISH"
 
     summary = {
+        "version": "1.3.0",
         "overall_score": normalized_score,
         "raw_points": f"{earned}/{possible}",
         "verdict": verdict,
@@ -206,7 +221,7 @@ def main():
         print("|---|---:|---|---:|")
         for name, data in pillars:
             if "error" in data:
-                print(f"| {name} | N/A | Skipped ({data['error'][:45]}...) | 0 |")
+                print(f"| {name} | N/A | Skipped ({data['error'][:50]}) | 0 |")
             else:
                 sc = f"{data.get('score', 0)}/{data.get('max_score', 0)}"
                 fc = len(data.get("findings", []))
@@ -225,7 +240,7 @@ def main():
                     print(f"   - **Fix:** {fix}")
 
         ffmpeg_cmds = []
-        for _, d in pillars:
+        for _, d in active_pillars:
             if d.get("ffmpeg_fix"):
                 ffmpeg_cmds.append(d["ffmpeg_fix"])
             if d.get("ffmpeg_silence_fix"):
@@ -235,7 +250,7 @@ def main():
             for cmd in ffmpeg_cmds:
                 print(f"```bash\n{cmd}\n```")
 
-    if args.fail_under > 0 and normalized_score < args.fail_under:
+    if args.fail_under > 0 and (possible == 0 or normalized_score < args.fail_under):
         sys.exit(1)
 
 

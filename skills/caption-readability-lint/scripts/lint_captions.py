@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-caption-readability-lint (v1.1): Zero-dependency linter & auto-fixer for
+caption-readability-lint (v1.3.0): Zero-dependency linter & auto-fixer for
 short-form subtitles (.srt, .ass, and Whisper .json).
 
-Upgrades in v1.1:
-- Capped per-rule scoring so one repeated warning never unfairly zeroes the score.
+Features:
+- Capped per-rule scoring so repeated minor warnings remain proportional.
 - Silent gap-extension in --fix to organically lower CPS without desyncing speech.
 - Semantic punctuation & conjunction-aware 2-line wrapping with orphan prevention.
 """
@@ -135,17 +135,13 @@ def strip_tags(text: str) -> str:
 
 
 def compute_capped_score(findings: list[dict], max_score: int = 25) -> int:
-    weights = {"CRITICAL": 5, "HIGH": 2.5, "MEDIUM": 1.0}
+    weights = {"CRITICAL": 5.0, "HIGH": 2.5, "MEDIUM": 1.0}
     per_rule: dict[str, float] = {}
     for f in findings:
         rule = f["rule"]
         per_rule[rule] = per_rule.get(rule, 0.0) + weights.get(f["severity"], 1.0)
 
-    total_deduction = 0.0
-    for rule, pts in per_rule.items():
-        cap = RULE_CAPS.get(rule, 5)
-        total_deduction += min(pts, float(cap))
-
+    total_deduction = sum(min(pts, float(RULE_CAPS.get(rule, 5))) for rule, pts in per_rule.items())
     return max(0, int(round(max_score - total_deduction)))
 
 
@@ -314,18 +310,14 @@ def semantic_two_line_wrap(words: list[str], max_chars_per_line: int = 22) -> st
         right = " ".join(right_words)
 
         cost = abs(len(left) - len(right))
-        # Penalize exceeding max line width heavily
         if len(left) > max_chars_per_line:
             cost += (len(left) - max_chars_per_line) * 6
         if len(right) > max_chars_per_line:
             cost += (len(right) - max_chars_per_line) * 6
-        # Penalize single orphan word on line 2
         if len(right_words) == 1 and len(left_words) >= 3:
             cost += 25
-        # Reward breaking after punctuation
         if left_words[-1].endswith((",", ".", "?", "!", ";", ":", "—")):
             cost -= 8
-        # Reward breaking right before a natural conjunction
         first_right_clean = re.sub(r"[^a-zA-Z]", "", right_words[0]).lower()
         if first_right_clean in CONJUNCTIONS:
             cost -= 5
@@ -345,14 +337,12 @@ def split_words_semantically(words: list[str], max_words: int = 6, max_chunk_cha
     for idx, w in enumerate(words):
         cand = cur + [w]
         cand_len = len(" ".join(cand))
-        # Flush if exceeding word or char limit
         if cur and (len(cand) > max_words or cand_len > max_chunk_chars):
             chunks.append(cur)
             cur = [w]
             continue
 
         cur.append(w)
-        # Natural early break on strong punctuation when chunk already has >= 3 words
         if len(cur) >= 3 and w.endswith((",", ".", "?", "!", ";")) and idx < len(words) - 2:
             chunks.append(cur)
             cur = []
@@ -360,7 +350,6 @@ def split_words_semantically(words: list[str], max_words: int = 6, max_chunk_cha
     if cur:
         chunks.append(cur)
 
-    # Avoid tiny 1-word trailing chunk
     if len(chunks) >= 2 and len(chunks[-1]) == 1 and len(chunks[-2]) > 2:
         chunks[-1].insert(0, chunks[-2].pop())
 
@@ -376,7 +365,6 @@ def fix_cues(
     gap_buffer: float = 0.04,
 ) -> list[Cue]:
     """Repair overlaps, dense blocks, orphan words, flash captions, and extend into silent gaps to lower CPS."""
-    # Step 1: Pre-expand source cues into silent gaps before splitting if CPS is high
     working = [Cue(c.index, max(0.0, c.start), max(c.start + 0.1, c.end), c.text) for c in cues if strip_tags(c.text)]
 
     for i, c in enumerate(working):
@@ -388,7 +376,6 @@ def fix_cues(
             if max_end > c.end:
                 c.end = min(c.start + needed_dur, max_end)
 
-    # Step 2: Split dense cues semantically and wrap lines cleanly
     fixed: list[Cue] = []
     for cue in working:
         clean = " ".join(strip_tags(cue.text).split())
@@ -410,7 +397,6 @@ def fix_cues(
                 fixed.append(Cue(0, cur, nxt, semantic_two_line_wrap(chunk, max_chars_per_line)))
                 cur = nxt
 
-    # Step 3: Resolve overlaps cleanly
     for i in range(len(fixed)):
         fixed[i].index = i + 1
         if i > 0 and fixed[i].start < fixed[i - 1].end + 0.01:
@@ -422,7 +408,6 @@ def fix_cues(
                 fixed[i - 1].end = max(fixed[i - 1].start + 0.30, fixed[i].start - 0.02)
                 fixed[i].start = max(fixed[i].start, fixed[i - 1].end + 0.02)
 
-    # Step 4: Post-split gap extension pass (extend each chunk into trailing silence to lower CPS / prevent flicker)
     for i in range(len(fixed)):
         flat_len = len(" ".join(fixed[i].text.split()))
         desired_dur = max(min_dur, flat_len / target_cps)
@@ -432,7 +417,6 @@ def fix_cues(
             if max_end > fixed[i].end:
                 fixed[i].end = min(fixed[i].start + desired_dur, max_end)
 
-        # Gentle pull-back into preceding silence (max 0.15s) if still below min_dur or high CPS
         cur_dur = fixed[i].end - fixed[i].start
         if cur_dur < desired_dur and i > 0:
             min_start = fixed[i - 1].end + gap_buffer

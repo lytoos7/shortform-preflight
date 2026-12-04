@@ -1,13 +1,13 @@
 {
-  "metadata": {
-    "last_verified": "2026-12-04",
-    "basis": "Approximate measurements of the Instagram Reels, YouTube Shorts, and TikTok player UI on 1080x1920 devices. Platform interfaces change over time and vary by device and app version, so treat these boundaries as conservative approximations and re-verify them against the current apps before relying on exact pixel values."
-  },
-  "canvas": {
+  "schema_version": "1.0.0",
+  "last_verified": "2026-12-04",
+  "reference_canvas": {
     "width": 1080,
     "height": 1920,
     "aspect_ratio": "9:16"
   },
+  "device_baseline": "Standard 9:16 vertical feed chrome observed on 19.5:9 to 20:9 iOS/Android mobile viewports.",
+  "provenance_note": "Coordinates are normalized ratios (0.0-1.0) derived from common creator safe-zone templates and mobile feed overlay measurements. Platform UI layouts evolve frequently and vary slightly across OS versions, display ratios, and sponsored/shop overlays. Re-verify periodically or pass a custom file with --zones.",
   "universal_safe_box": {
     "x1": 0.056,
     "y1": 0.145,
@@ -21,11 +21,12 @@
       "width": 820,
       "height": 1104
     },
-    "note": "Intersection safe area clear of UI overlays across Instagram Reels, YouTube Shorts, and TikTok."
+    "note": "Conservative intersection safe area clear of primary UI chrome across Instagram Reels, YouTube Shorts, and TikTok."
   },
   "platforms": {
     "instagram_reels": {
       "label": "Instagram Reels",
+      "reference_basis": "Mobile feed overlay: top camera/Reels header, right Like/Comment/Share/Audio rail, bottom profile + 2-line caption + audio ticker.",
       "danger_zones": [
         {
           "name": "top_status_and_camera",
@@ -52,6 +53,7 @@
     },
     "youtube_shorts": {
       "label": "YouTube Shorts",
+      "reference_basis": "Mobile feed overlay: top search/menu controls, right Like/Dislike/Comment/Share/Remix rail, bottom channel handle + title + sound pill.",
       "danger_zones": [
         {
           "name": "top_search_menu",
@@ -78,6 +80,7 @@
     },
     "tiktok": {
       "label": "TikTok",
+      "reference_basis": "Mobile feed overlay: top Following/For You/Search tabs, right Profile/Like/Comment/Bookmark/Share rail, bottom username + description + sound + nav bar.",
       "danger_zones": [
         {
           "name": "top_for_you_tabs",
