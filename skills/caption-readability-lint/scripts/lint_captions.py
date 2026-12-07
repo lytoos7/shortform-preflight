@@ -366,6 +366,9 @@ def fix_cues(
 ) -> list[Cue]:
     """Repair overlaps, dense blocks, orphan words, flash captions, and extend into silent gaps to lower CPS."""
     working = [Cue(c.index, max(0.0, c.start), max(c.start + 0.1, c.end), c.text) for c in cues if strip_tags(c.text)]
+    # Overlap resolution below assumes chronological order; sort first so
+    # out-of-order source cues cannot produce inverted (negative) durations.
+    working.sort(key=lambda c: c.start)
 
     for i, c in enumerate(working):
         flat_len = len(" ".join(strip_tags(c.text).split()))
@@ -407,6 +410,9 @@ def fix_cues(
             else:
                 fixed[i - 1].end = max(fixed[i - 1].start + 0.30, fixed[i].start - 0.02)
                 fixed[i].start = max(fixed[i].start, fixed[i - 1].end + 0.02)
+            # Invariant: a cue's start must never pass its own end (negative duration).
+            if fixed[i].start >= fixed[i].end:
+                fixed[i].end = fixed[i].start + 0.30
 
     for i in range(len(fixed)):
         flat_len = len(" ".join(fixed[i].text.split()))
@@ -454,7 +460,9 @@ def main():
     report = lint_cues(cues, max_cps=args.max_cps, max_words=args.max_words)
 
     if args.fix:
-        repaired = fix_cues(cues, target_cps=max(14.0, args.max_cps - 0.5), max_words=min(args.max_words, 6))
+        # Aim slightly under the user's ceiling, but never above it: a stricter
+        # user --max-cps (e.g. 10) must be honoured, not overridden by a floor.
+        repaired = fix_cues(cues, target_cps=max(1.0, args.max_cps - 0.5), max_words=min(args.max_words, 6))
         out_path = Path(args.fix)
         write_srt(repaired, out_path)
         after_report = lint_cues(repaired, max_cps=args.max_cps, max_words=args.max_words)

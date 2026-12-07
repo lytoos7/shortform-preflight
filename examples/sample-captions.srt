@@ -1,20 +1,20 @@
 1
 00:00:01,000 --> 00:00:03,400
-Kenapa sembilan puluh persen video Reels dan Shorts kamu langsung di-skip?
+Why do ninety percent of Reels and Shorts get skipped instantly?
 
 2
 00:00:03,250 --> 00:00:03,600
-Ini alasannya!
+Here is the reason!
 
 3
 00:00:05,200 --> 00:00:07,800
-Teks penting sering ketutupan tombol
+Important text often gets hidden behind buttons
 like
 
 4
 00:00:08,100 --> 00:00:13,600
-Selain itu, jeda hening di awal dan volume audio pelan membuat algoritma menghentikan videomu.
+Also, a silent opening and low audio volume make the algorithm stop your video.
 
 5
 00:00:15,600 --> 00:00:18,400
-Jangan lupa like dan subscribe untuk part selanjutnya!
+Don't forget to like and subscribe for part two!

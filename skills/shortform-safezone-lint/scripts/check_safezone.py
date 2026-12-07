@@ -206,6 +206,7 @@ def analyze_image_pil(
     safe_top_px = round(sb["y1"] * h)
     safe_bottom_px = round(sb["y2"] * h)
     safe_right_px = round(sb["x2"] * w)
+    safe_left_px = round(sb["x1"] * w)
     min_bottom_margin_px = h - safe_bottom_px
     min_right_margin_px = w - safe_right_px
 
@@ -214,6 +215,8 @@ def analyze_image_pil(
             fix_msg = f"Move bottom text/CTA up so y <= {safe_bottom_px}px (bottom >= {min_bottom_margin_px}px / >= 28% on {w}x{h})."
         elif zcat == "right":
             fix_msg = f"Shift right-aligned elements left so x <= {safe_right_px}px (right margin >= {min_right_margin_px}px / >= 18.5%)."
+        elif zcat == "left":
+            fix_msg = f"Shift left-aligned elements right so x >= {safe_left_px}px (left margin >= {safe_left_px}px / >= 5.6% on {w}x{h})."
         else:
             fix_msg = f"Move top title/badge down so y >= {safe_top_px}px (top margin >= {safe_top_px}px / >= 14.5%)."
 
@@ -261,6 +264,8 @@ def analyze_image_pil(
             draw_tag(24, 24, "HUD OVERLAP ALERT: TOP NAV / CAMERA", (220, 38, 38, 235))
         if "right" in grouped_hits:
             draw_tag(max(24, int(0.58 * w)), int(0.45 * h), "HUD OVERLAP ALERT: RIGHT RAIL", (220, 38, 38, 235))
+        if "left" in grouped_hits:
+            draw_tag(24, int(0.45 * h), "HUD OVERLAP ALERT: LEFT EDGE", (220, 38, 38, 235))
         if "bottom" in grouped_hits:
             draw_tag(24, int(0.74 * h), "HUD OVERLAP ALERT: BOTTOM CAPTION / AUDIO", (220, 38, 38, 235))
 
@@ -408,9 +413,11 @@ def analyze_code_file(
     sb = zones["universal_safe_box"]
     safe_top_y = round(sb["y1"] * canvas_h)
     safe_bottom_y = round(sb["y2"] * canvas_h)
+    safe_left_x = round(sb["x1"] * canvas_w)
     min_top_margin = safe_top_y                          # ~14.5% of height
     min_bottom_margin = canvas_h - safe_bottom_y         # ~28.0% of height
     min_right_margin = canvas_w - round(sb["x2"] * canvas_w)  # ~18.5% of width
+    min_left_margin = safe_left_x                        # ~5.6% of width
     crit_bottom_cut = round(0.182 * canvas_h)            # ~350px on 1920h
 
     findings = []
@@ -422,17 +429,21 @@ def analyze_code_file(
         code_line = re.sub(r"(?<!:)//.*$", "", raw_line)
         code_line = re.sub(r"/\*.*?\*/", "", code_line)
 
-        # 1. CSS / React style: bottom, top, right — captures full numeric+unit token cleanly
+        # 1. CSS / React style: bottom, top, right, left — captures full numeric+unit token cleanly.
+        # The (?<![\w-]) lookbehind requires the WHOLE property name to match, so
+        # `border-bottom`, `margin-bottom`, `padding-bottom`, `margin-top`, and
+        # `padding-right` are never misread as `bottom` / `top` / `right`.
         for prop, axis_px, min_req, zname in [
             ("bottom", canvas_h, min_bottom_margin, "bottom_hud_zone"),
             ("top", canvas_h, min_top_margin, "top_hud_zone"),
             ("right", canvas_w, min_right_margin, "right_hud_zone"),
+            ("left", canvas_w, min_left_margin, "left_hud_zone"),
         ]:
             # Match full token including any trailing unit characters so "40rem" is NEVER truncated to "40"
-            for m_prop in re.finditer(rf"\b{prop}\s*:\s*(['\"]?\d+(?:\.\d+)?\s*[a-zA-Z%]*['\"]?)", code_line):
+            for m_prop in re.finditer(rf"(?<![\w-]){prop}\s*:\s*(['\"]?\d+(?:\.\d+)?\s*[a-zA-Z%]*['\"]?)", code_line):
                 raw_tok = m_prop.group(1).strip()
                 px_val = parse_css_length_to_px(raw_tok, axis_px, canvas_w, canvas_h, root_font_size)
-                if px_val is not None and (prop == "bottom" or px_val > 0) and px_val < min_req:
+                if px_val is not None and px_val < min_req:
                     sev = "CRITICAL" if (prop == "bottom" and px_val < crit_bottom_cut) else "HIGH"
                     pct_req = round((min_req / axis_px) * 100, 1)
                     rec_px = min_req + max(10, round(0.01 * axis_px))
@@ -449,12 +460,15 @@ def analyze_code_file(
                         "fix": f"Change to `{prop}: {rec_px}px` (or `{pct_req + 1:.0f}%` / `{rec_px / root_font_size:.1f}rem`).",
                     })
 
-        # 2. Tailwind CSS classes: bottom-10, bottom-[40rem], bottom-[180px], bottom-[12%], pb-12, top-8, right-4
-        for tw_match in re.finditer(r"\b(bottom|top|right|pb|pt|pr)-(\[[^\]]+\]|\d+(?:\.\d+)?)(?![\w-])", code_line):
+        # 2. Tailwind CSS positional classes: bottom-10, bottom-[40rem], bottom-[180px],
+        # bottom-[12%], top-8, right-4, left-2. Padding utilities (pb-*, pt-*, pr-*, pl-*)
+        # describe inner spacing, not element position, so they are intentionally NOT
+        # flagged as HUD collisions.
+        for tw_match in re.finditer(r"\b(bottom|top|right|left)-(\[[^\]]+\]|\d+(?:\.\d+)?)(?![\w-])", code_line):
             prefix, val_token = tw_match.group(1), tw_match.group(2)
-            prop = {"pb": "bottom", "pt": "top", "pr": "right"}.get(prefix, prefix)
-            axis_px = canvas_w if prop == "right" else canvas_h
-            min_req = {"bottom": min_bottom_margin, "top": min_top_margin, "right": min_right_margin}[prop]
+            prop = prefix
+            axis_px = canvas_w if prop in ("right", "left") else canvas_h
+            min_req = {"bottom": min_bottom_margin, "top": min_top_margin, "right": min_right_margin, "left": min_left_margin}[prop]
 
             if val_token.startswith("[") and val_token.endswith("]"):
                 inner = val_token[1:-1]
@@ -466,7 +480,7 @@ def analyze_code_file(
                 except ValueError:
                     px_val = None
 
-            if px_val is not None and px_val < min_req and (prop == "bottom" or px_val > 0):
+            if px_val is not None and px_val < min_req:
                 sev = "CRITICAL" if (prop == "bottom" and px_val < crit_bottom_cut) else "HIGH"
                 rec_px = min_req + max(10, round(0.01 * axis_px))
                 findings.append({
@@ -506,6 +520,20 @@ def analyze_code_file(
                     "fix": f"Move SVG text to `y=\"{safe_top_y + round(0.02 * canvas_h)}\"` or lower.",
                 })
 
+        # 4. SVG <text x="..."> against the documented left safe-zone margin
+        for m_svg_x in re.finditer(r'<text[^>]*\bx=["\'](\d+(?:\.\d+)?)["\']', code_line):
+            val = float(m_svg_x.group(1))
+            if val < safe_left_x:
+                findings.append({
+                    "severity": "HIGH",
+                    "platform": "Reels / Shorts / TikTok",
+                    "zone": "left_hud_zone",
+                    "line": i,
+                    "detail": f"SVG `<text x=\"{val:g}\">` is inside the left HUD zone (< {safe_left_x}px on {canvas_w}x{canvas_h}).",
+                    "snippet": raw_line.strip(),
+                    "fix": f"Move SVG text to `x=\"{safe_left_x + round(0.02 * canvas_w)}\"` or further right.",
+                })
+
     zone_penalties: dict[str, int] = {}
     sev_pts = {"CRITICAL": 9, "HIGH": 5, "MEDIUM": 2}
     for f in findings:
@@ -539,10 +567,23 @@ def main():
     parser.add_argument("--json", action="store_true", help="Output JSON report")
     args = parser.parse_args()
 
+    def fail(message: str):
+        """Exit with code 2, emitting a JSON error report when --json was requested."""
+        if args.json:
+            print(json.dumps({
+                "module": "shortform-safezone-lint",
+                "score": 0,
+                "max_score": 25,
+                "error": message,
+                "findings": [],
+            }, indent=2))
+        else:
+            print(f"Error: {message}", file=sys.stderr)
+        sys.exit(2)
+
     in_path = Path(args.input)
     if not in_path.exists():
-        print(f"Error: File not found: {in_path}", file=sys.stderr)
-        sys.exit(2)
+        fail(f"File not found: {in_path}")
 
     zones = load_hud_zones(Path(args.zones))
     ext = in_path.suffix.lower()
@@ -550,17 +591,18 @@ def main():
 
     if ext in IMAGE_EXTS:
         if not HAS_PIL:
-            print("Error: Pillow is required for image mode (`pip install Pillow`).", file=sys.stderr)
-            sys.exit(2)
+            fail("Pillow is required for image mode (`pip install Pillow`).")
         report = analyze_image_pil(in_path, zones, overlay_out=overlay_out, sensitivity=args.sensitivity)
     elif ext in VIDEO_EXTS:
         report = analyze_video(in_path, zones, overlay_out=overlay_out, samples=args.samples, sensitivity=args.sensitivity)
     elif ext in CODE_EXTS:
-        canvas_override = parse_canvas_arg(args.canvas) if args.canvas else None
+        try:
+            canvas_override = parse_canvas_arg(args.canvas) if args.canvas else None
+        except ValueError as exc:
+            fail(str(exc))
         report = analyze_code_file(in_path, zones, canvas=canvas_override, root_font_size=args.root_font_size)
     else:
-        print(f"Error: Unsupported file extension: {ext}", file=sys.stderr)
-        sys.exit(2)
+        fail(f"Unsupported file extension: {ext}")
 
     if args.json:
         print(json.dumps(report, indent=2))

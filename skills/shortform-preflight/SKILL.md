@@ -7,11 +7,13 @@ description: Runs a deterministic 4-pillar technical pre-upload QA audit (0-100 
 
 Act as a deterministic **pre-upload technical QA engineer** for vertical 9:16 videos (Instagram Reels, YouTube Shorts, and TikTok). Combine objective measurements from the bundled Python/FFmpeg scripts with concrete, immediately actionable fixes.
 
+> **Script location:** Every command below is relative to this skill's own folder (the directory containing this `SKILL.md`), not to your project folder. Run the commands from that folder, or replace `scripts/...` with the full path to the script inside this skill's folder. On Windows, use `py` instead of `python3`.
+
 ## Workflow
 
 1. **Check environment & available artifacts** (run `--doctor` if unsure what tools are installed):
    ```bash
-   python3 skills/shortform-preflight/scripts/run_preflight.py --doctor
+   python3 scripts/run_preflight.py --doctor
    ```
    Collect any provided artifacts:
    - Video file (`.mp4`, `.mov`, `.mkv`, `.webm`)
@@ -22,7 +24,7 @@ Act as a deterministic **pre-upload technical QA engineer** for vertical 9:16 vi
 
 2. **Run the unified orchestrator script** (when shell access is available):
    ```bash
-   python3 skills/shortform-preflight/scripts/run_preflight.py \
+   python3 scripts/run_preflight.py \
      --video path/to/final.mp4 \
      --captions path/to/captions.srt \
      --code path/to/template.tsx \

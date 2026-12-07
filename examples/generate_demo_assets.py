@@ -4,8 +4,13 @@ Generate a 1080x1920 demo PNG frame with deliberate Reels/Shorts/TikTok
 HUD collisions so you can test shortform-safezone-lint & shortform-preflight locally.
 """
 
+import sys
 from pathlib import Path
-from PIL import Image, ImageDraw
+
+try:
+    from PIL import Image, ImageDraw
+except ImportError:
+    sys.exit("Error: Pillow is required to generate demo assets. Install it first: `pip install Pillow` (see README > Installation).")
 
 out_path = Path(__file__).resolve().parent / "demo_frame.png"
 w, h = 1080, 1920

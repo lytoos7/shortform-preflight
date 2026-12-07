@@ -95,14 +95,50 @@ def measure_pcm_edge_silence(
 
 def extract_clean_lines(path: Path) -> list[str]:
     raw = path.read_text(encoding="utf-8-sig", errors="ignore")
-    if path.suffix.lower() == ".srt":
+    suffix = path.suffix.lower()
+
+    if suffix == ".srt":
+        # Block-based parsing: caption text is everything after the block's
+        # timing line. Taking lines by position (instead of dropping digit-only
+        # lines) keeps legitimate numeric caption text such as "2026" intact;
+        # the cue index sits before the timing line, so it is excluded.
         lines = []
-        for ln in raw.splitlines():
-            s = ln.strip()
-            if not s or s.isdigit() or "-->" in s:
+        for block in re.split(r"\r?\n\s*\r?\n", raw.strip()):
+            blines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+            t_idx = next((i for i, ln in enumerate(blines) if "-->" in ln), None)
+            if t_idx is None:
                 continue
-            lines.append(re.sub(r"<[^>]+>", "", s))
+            for ln in blines[t_idx + 1:]:
+                lines.append(re.sub(r"<[^>]+>", "", ln))
         return lines
+
+    if suffix == ".ass":
+        lines = []
+        for line in raw.splitlines():
+            if line.startswith("Dialogue:"):
+                parts = line[len("Dialogue:"):].split(",", 9)
+                if len(parts) < 10:
+                    continue
+                text = re.sub(r"\{[^}]*\}", "", parts[9]).replace("\\N", " ").replace("\\n", " ").strip()
+                if text:
+                    lines.append(text)
+        return lines
+
+    if suffix == ".json":
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        segments = data.get("segments") if isinstance(data, dict) else data
+        lines = []
+        if isinstance(segments, list):
+            for seg in segments:
+                if isinstance(seg, dict):
+                    text = str(seg.get("text", seg.get("word", ""))).strip()
+                    if text:
+                        lines.append(text)
+        return lines
+
     return [ln.strip() for ln in raw.splitlines() if ln.strip()]
 
 
@@ -141,7 +177,7 @@ def audit_script_loop(script_path: Path) -> dict:
             "severity": "MEDIUM",
             "rule": "hard-stop-ending",
             "detail": f"Closing sentence ends on a hard stop (`{closing_clean[-30:]}`), making the loop transition obvious.",
-            "fix": f"Rewrite the last clause to end with a connector (e.g., '...dan itulah alasan kenapa') that leads grammatically into \"{opening}\".",
+            "fix": f"Rewrite the last clause to end with a connector (e.g., '...and that is exactly why') that leads grammatically into \"{opening}\".",
         })
 
     return {"findings": findings, "seam_preview": seam_preview}
@@ -159,10 +195,26 @@ def audit_video_seam(video_path: Path) -> dict:
         }
 
     probe = subprocess.run(
-        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
+        [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(video_path)],
         capture_output=True, text=True,
     )
-    duration = float(probe.stdout.strip() or 0.0)
+    try:
+        meta = json.loads(probe.stdout or "{}")
+    except json.JSONDecodeError:
+        meta = {}
+    try:
+        duration = float((meta.get("format") or {}).get("duration"))
+    except (TypeError, ValueError):
+        # ffprobe reports "N/A" for some .webm/.mkv or damaged containers.
+        duration = 0.0
+    if probe.returncode != 0 or duration <= 0:
+        return {
+            "error": "ffprobe could not determine the video duration (file may be corrupt, truncated, or an unsupported container).",
+            "findings": [],
+            "metrics": {},
+            "ffmpeg_fix": None,
+        }
+    has_audio = any(s.get("codec_type") == "audio" for s in meta.get("streams") or [])
     findings = []
     metrics: dict = {"duration_s": round(duration, 2)}
 
@@ -195,6 +247,15 @@ def audit_video_seam(video_path: Path) -> dict:
                 "detail": f"End-to-start RGB visual difference is {rgb_pct:.1f}% (luminance delta {lum_pct:.1f}%).",
                 "fix": "Add a subtle 0.10s cross-dissolve or matching background plate for an invisible loop.",
             })
+    else:
+        # FFmpeg ran but could not decode the seam frames: report an error
+        # instead of silently scoring an unmeasured seam as perfect.
+        return {
+            "error": "FFmpeg could not decode the first/last frames of this video (file may be corrupt or use an unsupported codec).",
+            "findings": [],
+            "metrics": metrics,
+            "ffmpeg_fix": None,
+        }
 
     p_head = subprocess.run(
         [ffmpeg, "-v", "error", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-t", "1.0", "-f", "s16le", "pipe:1"],
@@ -211,7 +272,21 @@ def audit_video_seam(video_path: Path) -> dict:
     trim_start = 0.0
     trim_end = duration
 
-    if len(p_head.stdout) >= 320 and len(p_tail.stdout) >= 320:
+    if not has_audio:
+        findings.append({
+            "severity": "MEDIUM",
+            "rule": "no-audio-track",
+            "detail": "Video has no audio stream, so head/tail silence and click checks at the loop seam could not be measured.",
+            "fix": "Add an audio track (music/voiceover) that runs continuously across the loop point, then re-run.",
+        })
+    elif len(p_head.stdout) < 320 or len(p_tail.stdout) < 320:
+        findings.append({
+            "severity": "HIGH",
+            "rule": "audio-decode-failed",
+            "detail": "FFmpeg could not decode audio at the loop seam even though the video has an audio stream; the audio seam was not measured.",
+            "fix": "Re-encode the audio track (e.g., AAC 192k) and re-run the audit.",
+        })
+    else:
         metrics["head_silence_s"] = head_sil
         metrics["tail_silence_s"] = tail_sil
         metrics["audio_start_rms"] = rms_start
@@ -239,12 +314,20 @@ def audit_video_seam(video_path: Path) -> dict:
     fade_out_st = max(0.0, new_dur - 0.04)
     out_name = f"{video_path.stem}_loopready.mp4"
     trim_args = f"-ss {trim_start:.2f} -to {trim_end:.2f} " if (trim_start > 0 or trim_end < duration - 0.05) else ""
-    ffmpeg_fix = (
-        f"ffmpeg -y {trim_args}-i \"{video_path}\" "
-        f"-c:v libx264 -crf 18 -pix_fmt yuv420p "
-        f"-af \"afade=t=in:st=0:d=0.03,afade=t=out:st={fade_out_st:.2f}:d=0.04\" "
-        f"-c:a aac -b:a 192k -movflags +faststart \"{out_name}\""
-    )
+    if has_audio:
+        ffmpeg_fix = (
+            f"ffmpeg -y {trim_args}-i \"{video_path}\" "
+            f"-c:v libx264 -crf 18 -pix_fmt yuv420p "
+            f"-af \"afade=t=in:st=0:d=0.03,afade=t=out:st={fade_out_st:.2f}:d=0.04\" "
+            f"-c:a aac -b:a 192k -movflags +faststart \"{out_name}\""
+        )
+    else:
+        # No audio stream: audio fade/AAC flags would fail, so emit a video-only trim.
+        ffmpeg_fix = (
+            f"ffmpeg -y {trim_args}-i \"{video_path}\" "
+            f"-c:v libx264 -crf 18 -pix_fmt yuv420p "
+            f"-an -movflags +faststart \"{out_name}\""
+        )
 
     return {"findings": findings, "metrics": metrics, "ffmpeg_fix": ffmpeg_fix}
 

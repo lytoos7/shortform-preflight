@@ -14,14 +14,16 @@ Make mobile subtitles effortless to scan at arm's length on a 6-inch screen.
 - **Chunk Density:** `2–6 words` per screen (`<= 24` chars per line, `<= 2` lines).
 - **Clean Typography:** Zero timestamp overlaps, punctuation/conjunction-aware 2-line breaks, and no dangling single orphan words.
 
+> **Script location:** Every command below is relative to this skill's own folder (the directory containing this `SKILL.md`), not to your project folder. Run the commands from that folder, or replace `scripts/...` with the full path to the script inside this skill's folder. On Windows, use `py` instead of `python3`.
+
 ## Workflow
 
 1. **Run the linter** on `.srt`, `.ass`, or Whisper `.json`:
    ```bash
-   python3 skills/caption-readability-lint/scripts/lint_captions.py captions.srt
+   python3 scripts/lint_captions.py captions.srt
    ```
 2. **Auto-fix with gap-extension and semantic wrapping:**
    ```bash
-   python3 skills/caption-readability-lint/scripts/lint_captions.py captions.srt --fix captions-fixed.srt
+   python3 scripts/lint_captions.py captions.srt --fix captions-fixed.srt
    ```
 3. **Highlight Punch Words:** Suggest 1–2 emphasis words every 3–5 seconds for color/scale animation.

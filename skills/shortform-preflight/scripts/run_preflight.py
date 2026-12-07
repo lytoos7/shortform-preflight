@@ -11,6 +11,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Windows consoles default to legacy codepages (e.g. cp1252) that cannot encode
+# the scorecard's emoji/accent characters; force UTF-8 with replacement so the
+# report never crashes with UnicodeEncodeError.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 SKILLS_ROOT = Path(__file__).resolve().parent.parent.parent
 SAFEZONE_SCRIPT = SKILLS_ROOT / "shortform-safezone-lint" / "scripts" / "check_safezone.py"
 RETENTION_SCRIPT = SKILLS_ROOT / "retention-drop-forensics" / "scripts" / "audit_retention.py"
@@ -25,14 +34,29 @@ def run_doctor() -> dict:
     except ImportError:
         pil_ver = None
 
+    sibling_scripts = {
+        "shortform-safezone-lint": SAFEZONE_SCRIPT,
+        "retention-drop-forensics": RETENTION_SCRIPT,
+        "caption-readability-lint": CAPTION_SCRIPT,
+        "seamless-loop-engineer": LOOP_SCRIPT,
+    }
+    script_status = {
+        name: (str(path) if path.is_file() else "missing (copy all 5 skill folders together)")
+        for name, path in sibling_scripts.items()
+    }
+    all_scripts_present = all(path.is_file() for path in sibling_scripts.values())
+
     return {
         "python": sys.version.split()[0],
         "pillow": pil_ver or "missing (optional: `pip install Pillow` for image/overlay analysis)",
         "ffmpeg": shutil.which("ffmpeg") or "missing (optional: required for .mp4/.mov auditing)",
         "ffprobe": shutil.which("ffprobe") or "missing (optional: required for .mp4/.mov auditing)",
-        "ready_for_captions_and_code": True,
+        "sibling_scripts": script_status,
+        "ready_for_captions_and_code": bool(CAPTION_SCRIPT.is_file() and SAFEZONE_SCRIPT.is_file()),
         "ready_for_images": pil_ver is not None,
         "ready_for_videos": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
+        "ready_for_full_audit": bool(all_scripts_present and pil_ver is not None
+                                     and shutil.which("ffmpeg") and shutil.which("ffprobe")),
     }
 
 
@@ -55,9 +79,19 @@ def run_json_script(cmd: list[str]) -> dict:
 def merge_safezone_reports(visual_res: dict, code_res: dict) -> dict:
     """Blend visual and code safe-zone audits into a single 25-pt pillar."""
     if "error" in visual_res:
-        return code_res
+        merged = dict(code_res)
+        merged["warning"] = (
+            f"Visual safe-zone audit was skipped ({visual_res['error']}); "
+            "the Safe-Zone score reflects code analysis only."
+        )
+        return merged
     if "error" in code_res:
-        return visual_res
+        merged = dict(visual_res)
+        merged["warning"] = (
+            f"Code safe-zone audit was skipped ({code_res['error']}); "
+            "the Safe-Zone score reflects visual analysis only."
+        )
+        return merged
 
     blended_score = int(round((visual_res.get("score", 0) + code_res.get("score", 0)) / 2.0))
     combined_findings = []
@@ -227,6 +261,9 @@ def main():
                 fc = len(data.get("findings", []))
                 st = "PASS" if fc == 0 else ("FAIL" if any(f.get("severity") == "CRITICAL" for f in data.get("findings", [])) else "WARN")
                 print(f"| {name} | {sc} | {st} | {fc} |")
+        for name, data in pillars:
+            if data.get("warning"):
+                print(f"\n> **Note ({name}):** {data['warning']}")
 
         if all_findings:
             print("\n## Priority Findings")

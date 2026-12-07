@@ -3,7 +3,7 @@
 retention-drop-forensics (v1.3.1): Audits short-form videos (.mp4/.mov) via
 ffmpeg/ffprobe for hook dead air, mid-video silence gaps, style-aware visual
 stagnation, and audio loudness/true-peak targets. Also supports pre-render
-pacing audits on .srt/.txt scripts.
+pacing audits on .srt, .ass, Whisper .json, and .txt scripts.
 """
 
 import argparse
@@ -154,8 +154,59 @@ def parse_srt_blocks(text: str) -> list[tuple[float, float, str]]:
             continue
         s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4).ljust(3, "0")) / 1000.0
         e = int(m.group(5)) * 3600 + int(m.group(6)) * 60 + int(m.group(7)) + int(m.group(8).ljust(3, "0")) / 1000.0
-        body = " ".join(ln for ln in lines if ln != tline and not ln.isdigit())
+        # Caption text is everything AFTER the timing line. Taking lines by
+        # position (instead of filtering out digit-only lines) keeps legitimate
+        # numeric caption text such as "2026" or "100" intact; the SRT cue
+        # index sits before the timing line, so it is excluded automatically.
+        t_idx = lines.index(tline)
+        body = " ".join(lines[t_idx + 1:])
         out.append((s, e, body))
+    return out
+
+
+def parse_ass_cues(text: str) -> list[tuple[float, float, str]]:
+    """Parse ASS/SSA Dialogue lines into (start, end, text) cues."""
+    out = []
+    for line in text.splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        parts = line[len("Dialogue:"):].split(",", 9)
+        if len(parts) < 10:
+            continue
+        try:
+            def _ts(ts: str) -> float:
+                h, m, s = ts.strip().split(":")
+                return int(h) * 3600 + int(m) * 60 + float(s)
+            start, end = _ts(parts[1]), _ts(parts[2])
+        except ValueError:
+            continue
+        body = re.sub(r"\{[^}]*\}", "", parts[9]).replace("\\N", " ").replace("\\n", " ").strip()
+        out.append((start, end, body))
+    return out
+
+
+def parse_whisper_cues(text: str) -> list[tuple[float, float, str]]:
+    """Parse Whisper JSON output (segments list or segment array) into cues."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    segments = []
+    if isinstance(data, dict) and isinstance(data.get("segments"), list):
+        segments = data["segments"]
+    elif isinstance(data, list):
+        segments = data
+    out = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        body = str(seg.get("text", seg.get("word", ""))).strip()
+        try:
+            start = float(seg.get("start", 0.0))
+            end = float(seg.get("end", 0.0))
+        except (TypeError, ValueError):
+            continue
+        out.append((start, end, body))
     return out
 
 
@@ -164,15 +215,26 @@ def audit_script_pacing(script_path: Path) -> dict:
     findings = []
     stats = {}
 
-    if script_path.suffix.lower() == ".srt":
-        cues = parse_srt_blocks(raw)
+    suffix = script_path.suffix.lower()
+    if suffix in (".srt", ".ass", ".json"):
+        if suffix == ".srt":
+            cues = parse_srt_blocks(raw)
+        elif suffix == ".ass":
+            cues = parse_ass_cues(raw)
+        else:
+            cues = parse_whisper_cues(raw)
         if not cues:
             return {
                 "module": "retention-drop-forensics",
-                "mode": "script-srt",
+                "mode": f"script-{suffix[1:]}",
                 "score": 15,
                 "max_score": 30,
-                "findings": [{"severity": "HIGH", "rule": "empty-srt", "detail": "No valid subtitle cues found."}],
+                "findings": [{
+                    "severity": "HIGH",
+                    "rule": "empty-captions",
+                    "detail": "No valid subtitle cues found.",
+                    "fix": "Check that the file is a valid subtitle file with at least one timed cue, then re-run.",
+                }],
                 "ffmpeg_fix": None,
             }
         first_start = cues[0][0]
@@ -255,7 +317,7 @@ def audit_video(
     target_lufs: float = -14.0,
     target_tp: float = -1.5,
     silence_db: float = -35.0,
-    min_silence: float = 0.65,
+    min_silence: float = 0.35,
     max_static_s: float | None = None,
     scene_threshold: float | None = None,
 ) -> dict:
@@ -280,8 +342,24 @@ def audit_video(
         [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(video_path)],
         capture_output=True, text=True,
     )
-    meta = json.loads(probe.stdout or "{}")
-    duration = float(meta.get("format", {}).get("duration", 0.0) or 0.0)
+    try:
+        meta = json.loads(probe.stdout or "{}")
+    except json.JSONDecodeError:
+        meta = {}
+    try:
+        duration = float(meta.get("format", {}).get("duration", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if probe.returncode != 0 or duration <= 0:
+        return {
+            "module": "retention-drop-forensics",
+            "mode": "video",
+            "input": str(video_path),
+            "score": 0,
+            "max_score": 30,
+            "error": "ffprobe could not read this video (file may be corrupt, truncated, or an unsupported container). Re-export the video and re-run.",
+            "findings": [],
+        }
     vstream = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), {})
     astream = next((s for s in meta.get("streams", []) if s.get("codec_type") == "audio"), None)
     width = int(vstream.get("width", 0) or 0)
@@ -314,7 +392,10 @@ def audit_video(
                 "fix": f"Trim the first {trim_start:.2f}s (`-ss {trim_start:.2f}`).",
             })
 
-        mid_silences = [s for s in silences if s[0] > 0.15 and s[1] < max(0.0, duration - 0.3)]
+        # Mid-video dead air keeps the documented >= 0.65s threshold; the finer
+        # 0.35s detection floor exists so the hook check above can resolve the
+        # 0.35s-0.64s band it promises.
+        mid_silences = [s for s in silences if s[0] > 0.15 and s[1] < max(0.0, duration - 0.3) and s[2] >= 0.65]
         for st, en, dur in mid_silences[:5]:
             findings.append({
                 "severity": "HIGH" if dur >= 1.2 else "MEDIUM",
@@ -355,11 +436,20 @@ def audit_video(
 
     trim_flag = f"-ss {trim_start:.2f} " if trim_start > 0 else ""
     out_name = f"{video_path.stem}_polished.mp4"
-    ffmpeg_fix = (
-        f"ffmpeg -y {trim_flag}-i \"{video_path}\" "
-        f"-c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p "
-        f"-af \"loudnorm=I={target_lufs:.1f}:TP={target_tp:.1f}:LRA=11\" -c:a aac -b:a 192k -movflags +faststart \"{out_name}\""
-    )
+    if astream:
+        ffmpeg_fix = (
+            f"ffmpeg -y {trim_flag}-i \"{video_path}\" "
+            f"-c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p "
+            f"-af \"loudnorm=I={target_lufs:.1f}:TP={target_tp:.1f}:LRA=11\" -c:a aac -b:a 192k -movflags +faststart \"{out_name}\""
+        )
+    else:
+        # No audio stream: a loudnorm/AAC command would fail, so the repair is
+        # a video-only re-encode (the missing-audio finding carries the audio fix).
+        ffmpeg_fix = (
+            f"ffmpeg -y {trim_flag}-i \"{video_path}\" "
+            f"-c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p "
+            f"-an -movflags +faststart \"{out_name}\""
+        )
     ffmpeg_silence_fix = None
     if mid_silences:
         ffmpeg_silence_fix = (
@@ -396,7 +486,7 @@ def audit_video(
 def main():
     parser = argparse.ArgumentParser(description="Audit Reels/Shorts/TikTok videos or scripts for technical retention risks.")
     parser.add_argument("video", nargs="?", help="Path to video file (.mp4/.mov/.mkv)")
-    parser.add_argument("--script", help="Path to .srt or .txt script for pre-render pacing audit")
+    parser.add_argument("--script", help="Path to .srt, .ass, Whisper .json, or .txt script for pre-render pacing audit")
     parser.add_argument("--style", choices=["talking-head", "documentary", "fast-cut"], default="documentary",
                         help="Pacing style preset for visual stagnation checks (default: documentary)")
     parser.add_argument("--target-lufs", type=float, default=-14.0, help="Target integrated loudness in LUFS (default: -14.0)")
@@ -444,7 +534,7 @@ def main():
         for i, f in enumerate(report["findings"], start=1):
             print(f"\n{i}. [{f['severity']}] `{f['rule']}` @ {f.get('timestamp', 'n/a')}")
             print(f"   - Why: {f['detail']}")
-            print(f"   - Fix: {f['fix']}")
+            print(f"   - Fix: {f.get('fix', 'See the detail above.')}")
     if report.get("ffmpeg_fix"):
         print(f"\nRecommended FFmpeg Fix:\n```bash\n{report['ffmpeg_fix']}\n```")
     if report.get("ffmpeg_silence_fix"):

@@ -23,11 +23,10 @@ Packaged as a **5-in-1 modular skill suite** following the open `SKILL.md` forma
 
 ## Installation
 
-### 1. Clone Locally
-```bash
-git clone https://github.com/YOUR_ORG_OR_USER/shortform-preflight.git
-cd shortform-preflight
-```
+### 1. Unpack the Purchased Package
+Extract the ZIP file you received after purchase, then open a terminal in the extracted `shortform-preflight` folder. Keep all 5 folders inside `skills/` together — the `shortform-preflight` orchestrator locates its 4 sibling skills relative to its own folder.
+
+> **Windows note:** use `py` instead of `python3` in every command below (the standard Windows Python launcher), e.g. `py skills/shortform-preflight/scripts/run_preflight.py --doctor`.
 
 ### 2. Copy Skills into Your Agent Directory
 Copy the 5 folders inside `skills/` into your agent's skill path:
@@ -35,15 +34,18 @@ Copy the 5 folders inside `skills/` into your agent's skill path:
 - **Claude Code:** `.claude/skills/` (project) or `~/.claude/skills/` (global)
 - **Muse AI / Open Agent Standard:** `.agents/skills/`
 
-*(Once published to your own GitHub repository, users can also install via `npx skills add lytoos7/shortform-preflight`.)*
+Each `SKILL.md` runs its scripts relative to that skill's own folder, so the skills keep working from any project directory after copying.
 
 ### 3. Optional Dependencies
 - **Python 3.10+** — required (standard library only for caption linting, template code auditing, and pre-render script pacing).
-- **Pillow** — optional, required for image/video safe-zone frame analysis and PNG overlay export:
+- **Pillow** — optional, required for image/video safe-zone frame analysis and PNG overlay export. Install it inside a virtual environment (recommended, and required on systems with externally managed Python — PEP 668):
   ```bash
+  python3 -m venv .venv
+  source .venv/bin/activate        # Windows: .venv\Scripts\activate
   pip install -r requirements.txt
   ```
-- **FFmpeg & FFprobe** — optional, required for `.mp4`/`.mov` auditing and repair commands.
+  Alternatively, `pip install .[vision]` from the package folder installs the same dependency plus the `shortform-preflight` console commands.
+- **FFmpeg & FFprobe** — optional, required for `.mp4`/`.mov` auditing and repair commands. Install with your OS package manager: `winget install Gyan.FFmpeg` (Windows), `brew install ffmpeg` (macOS), or `sudo apt install ffmpeg` (Debian/Ubuntu). Verify with `run_preflight.py --doctor`.
 
 ---
 
@@ -107,4 +109,4 @@ This project is a **technical pre-flight linter**, not a predictive algorithm si
 
 ## Changelog & License
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes. Licensed under the [MIT License](LICENSE).
+See [CHANGELOG.md](CHANGELOG.md) for release notes. Licensed under the [Lytoos Commercial License](LICENSE) — see `LICENSE` for the full terms.

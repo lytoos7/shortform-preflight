@@ -143,6 +143,51 @@ class TestSafeZoneLint(unittest.TestCase):
         self.assertIn("bottom_hud_zone", zones_hit)
         self.assertEqual(len(rep["findings"]), 4)
 
+    def test_compound_css_properties_and_tailwind_padding_not_flagged(self):
+        """Regression (F4): border-bottom / margin-bottom / padding-bottom /
+        margin-top / padding-right are whole property names, not bottom/top/right;
+        Tailwind padding utilities (pb-*, pt-*, pr-*) are inner spacing, not position."""
+        zones = check_safezone.load_hud_zones()
+        css = """
+        .card {
+          border-bottom: 1px solid #000;
+          margin-bottom: 16px;
+          padding-bottom: 12px;
+          margin-top: 8px;
+          padding-right: 12px;
+        }
+        """
+        tsx = 'export const B = () => <button className="pt-2 pb-2 pr-4">Go</button>;\n'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "card.css"
+            p.write_text(css, encoding="utf-8")
+            rep_css = check_safezone.analyze_code_file(p, zones)
+            q = Path(td) / "B.tsx"
+            q.write_text(tsx, encoding="utf-8")
+            rep_tsx = check_safezone.analyze_code_file(q, zones)
+
+        self.assertEqual(rep_css["findings"], [], f"False positives: {rep_css['findings']}")
+        self.assertEqual(rep_tsx["findings"], [], f"False positives: {rep_tsx['findings']}")
+
+    def test_zero_position_offsets_are_caught(self):
+        """Regression (F4): real `top: 0` / `right: 0` / `left: 0` collisions must be flagged."""
+        zones = check_safezone.load_hud_zones()
+        css = """
+        .a { top: 0; }
+        .b { right: 0; }
+        .c { left: 0; }
+        """
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "zero.css"
+            p.write_text(css, encoding="utf-8")
+            rep = check_safezone.analyze_code_file(p, zones)
+
+        zones_hit = {f["zone"] for f in rep["findings"]}
+        self.assertIn("top_hud_zone", zones_hit)
+        self.assertIn("right_hud_zone", zones_hit)
+        self.assertIn("left_hud_zone", zones_hit)
+        self.assertEqual(len(rep["findings"]), 3)
+
     def test_clean_image_passes(self):
         if not check_safezone.HAS_PIL:
             self.skipTest("Pillow not installed")
@@ -222,6 +267,59 @@ class TestSeamlessLoopEngineer(unittest.TestCase):
                 rep = check_loop.build_loop_report(video_path=dummy_mp4, script_path=None)
         self.assertIn("error", rep)
         self.assertNotIn("warning", rep)
+
+
+class TestNumericCaptionLinesKept(unittest.TestCase):
+    SRT = (
+        "1\n00:00:00,000 --> 00:00:02,000\n2026\n\n"
+        "2\n00:00:02,500 --> 00:00:04,500\nThe answer is\n100\n"
+    )
+
+    def test_retention_parser_keeps_numeric_caption_text(self):
+        """Regression (M7): numeric caption lines are speech, not cue indices."""
+        cues = audit_retention.parse_srt_blocks(self.SRT)
+        bodies = [c[2] for c in cues]
+        self.assertIn("2026", bodies[0])
+        self.assertIn("100", bodies[1])
+
+    def test_loop_parser_keeps_numeric_caption_text(self):
+        """Regression (M7): check_loop must not drop numeric caption lines either."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "caps.srt"
+            p.write_text(self.SRT, encoding="utf-8")
+            lines = check_loop.extract_clean_lines(p)
+        self.assertIn("2026", lines)
+        self.assertTrue(any("100" in ln for ln in lines))
+
+
+class TestAssAndWhisperPipeline(unittest.TestCase):
+    def test_retention_parses_whisper_json_as_cues(self):
+        """Regression (F5): Whisper .json must be parsed as timed cues, not raw text."""
+        payload = {"segments": [
+            {"start": 0.0, "end": 2.0, "text": "Hook line lands immediately"},
+            {"start": 2.2, "end": 4.0, "text": "and the story continues here"},
+        ]}
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "caps.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            rep = audit_retention.audit_script_pacing(p)
+        self.assertEqual(rep["stats"]["total_words"], 9)
+        self.assertEqual([f for f in rep["findings"] if f["rule"] == "overlong-script"], [])
+
+    def test_loop_parses_ass_dialogue_lines(self):
+        """Regression (F5): .ass Dialogue text, not [Script Info], drives the loop check."""
+        ass = (
+            "[Script Info]\nTitle: Demo\n\n[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Why do hooks fail\n"
+            "Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,because the opening never connects\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "caps.ass"
+            p.write_text(ass, encoding="utf-8")
+            lines = check_loop.extract_clean_lines(p)
+        self.assertEqual(lines[0], "Why do hooks fail")
+        self.assertNotIn("[Script Info]", lines)
 
 
 class TestOrchestratorScoring(unittest.TestCase):

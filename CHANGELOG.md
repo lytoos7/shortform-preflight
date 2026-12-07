@@ -11,23 +11,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `retention-drop-forensics` is no longer skipped by the Skills CLI: its
   SKILL.md description contained an unquoted `: ` ("retention risks: hook
   dead air..."), which strict YAML parsers reject as a nested mapping. The
-  description is now quoted, and all five skills are discovered. (The same
-  latent defect existed in the superseded v1.2.0 lineage's copy of the file.)
+  description is now quoted, and all five skills are discovered.
+- Skill execution paths: every `SKILL.md` now runs its scripts relative to
+  the skill's own folder, so the skills work after being copied into an
+  agent's skill directory.
+- Safe-zone code lint: CSS property matching is now whole-name
+  (`border-bottom`, `margin-bottom`, `padding-bottom` are no longer flagged
+  as `bottom`), Tailwind padding utilities (`pb-*`, `pt-*`, `pr-*`) are no
+  longer flagged as positional collisions, real `top: 0` / `right: 0` /
+  `left: 0` collisions are caught, and the documented left safe-zone margin
+  is enforced for CSS, Tailwind, and SVG coordinates.
+- Pipeline integrity: `.ass` and Whisper `.json` captions are now parsed
+  natively by the retention and loop pillars instead of being misread as
+  plain text.
+- Hook dead-air detection now resolves leading silences of 0.35s and up
+  (previously, silences between 0.35s and 0.64s were invisible).
+- CLI robustness: empty `.srt` files, `N/A` container durations, invalid
+  `--canvas` values, and missing Pillow now produce consistent errors
+  (with JSON output when `--json` is passed) instead of tracebacks;
+  undecodable videos report an error instead of a false perfect score;
+  videos without an audio track no longer receive an audio repair command.
+- SRT parsing no longer drops legitimate numeric caption lines
+  (e.g. "2026"); the caption auto-fixer can no longer create negative
+  durations and now honours a strict user `--max-cps`.
+- `run_preflight.py --doctor` verifies all four sibling skill scripts in
+  addition to Python, Pillow, FFmpeg, and FFprobe, and console output is
+  forced to UTF-8 so the scorecard prints correctly on Windows terminals.
+- Packaging: `pyproject.toml` declares a build system and console entry
+  points (`shortform-preflight`, `shortform-safezone-lint`,
+  `retention-drop-forensics`, `caption-readability-lint`,
+  `seamless-loop-engineer`), so `pip install .` works.
 
 ## [1.3.0] - 2026-12-04
 
 ### Changed
-- **This repository's codebase is now the 1.0.0 lineage described below.** It was
-  compared head-to-head against the v1.2.0 fix-pass lineage (demo scorecard,
-  synthetic defective video, CSS unit and canvas-scaling probes) and produced
-  identical detection results while natively including that lineage's fixes:
-  correct rem/em parsing, canvas-aware scaling, the loop pillar error contract,
-  dated HUD zone data, and documented detection limits. It adds a larger test
-  suite (16 tests), `vh`/`vw` unit support, and configurable loudness targets
-  (`--target-lufs`, `--target-tp`, default `-1.5 dBTP`). The 1.0.0 lineage is
-  adopted unchanged apart from the version number and the install command,
-  which now points at this repository. The v1.2.0 release remains in the
-  release history for reference.
+- Correct rem/em parsing, canvas-aware scaling, the loop pillar error
+  contract, dated HUD zone data, and documented detection limits.
+- Larger automated test suite (16 tests), `vh`/`vw` unit support, and
+  configurable loudness targets (`--target-lufs`, `--target-tp`, default
+  `-1.5 dBTP`).
 
 ## [1.0.0] - 2026-12-04
 

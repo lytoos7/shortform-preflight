@@ -11,3 +11,6 @@ examples/demo_frame.png
 examples/demo_overlay.png
 examples/demo_video.mp4
 examples/sample-captions-fixed.srt
+build/
+*.egg-info/
+.pytest_cache/
