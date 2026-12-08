@@ -20,10 +20,17 @@ STYLE_PRESETS = {
     "fast-cut":     {"scene_threshold": 0.20, "max_static_s": 2.5},
 }
 
+# Mid-video dead air is only a finding at >= 0.65s; shorter pauses are normal
+# speech breathing room. The generated silenceremove repair command MUST use
+# this same threshold, never the finer 0.35s hook-detection floor.
+MID_SILENCE_MIN_S = 0.65
+
 RULE_CAPS = {
     "hook-dead-air": 10,
     "missing-audio-track": 15,
     "mid-video-dead-air": 8,
+    "audio-decode-failed": 6,
+    "video-decode-failed": 6,
     "visual-stagnation": 8,
     "audio-too-quiet": 6,
     "audio-over-compressed": 4,
@@ -378,6 +385,16 @@ def audit_video(
             [ffmpeg, "-i", str(video_path), "-vn", "-af", af, "-f", "null", "-"],
             capture_output=True, text=True,
         )
+        if proc_a.returncode != 0:
+            # A failed decode must never pass silently as "no loudness data":
+            # unmeasured audio is a finding, not a clean bill of health.
+            findings.append({
+                "severity": "HIGH",
+                "rule": "audio-decode-failed",
+                "timestamp": "full video",
+                "detail": f"FFmpeg failed to decode the audio stream (exit code {proc_a.returncode}); silence and loudness could not be measured.",
+                "fix": "Re-export the video with a standard AAC/PCM audio track and re-run the audit.",
+            })
         silences = parse_silencedetect_output(proc_a.stderr, duration)
         lufs_i, true_peak = parse_ebur128_output(proc_a.stderr)
 
@@ -395,7 +412,7 @@ def audit_video(
         # Mid-video dead air keeps the documented >= 0.65s threshold; the finer
         # 0.35s detection floor exists so the hook check above can resolve the
         # 0.35s-0.64s band it promises.
-        mid_silences = [s for s in silences if s[0] > 0.15 and s[1] < max(0.0, duration - 0.3) and s[2] >= 0.65]
+        mid_silences = [s for s in silences if s[0] > 0.15 and s[1] < max(0.0, duration - 0.3) and s[2] >= MID_SILENCE_MIN_S]
         for st, en, dur in mid_silences[:5]:
             findings.append({
                 "severity": "HIGH" if dur >= 1.2 else "MEDIUM",
@@ -419,7 +436,18 @@ def audit_video(
         [ffmpeg, "-i", str(video_path), "-an", "-vf", f"select='gt(scene,{eff_scene})',showinfo", "-f", "null", "-"],
         capture_output=True, text=True,
     )
-    cuts = parse_scene_cuts_output(proc_v.stderr, duration)
+    video_decode_failed = proc_v.returncode != 0
+    if video_decode_failed:
+        findings.append({
+            "severity": "HIGH",
+            "rule": "video-decode-failed",
+            "timestamp": "full video",
+            "detail": f"FFmpeg failed to decode the video stream (exit code {proc_v.returncode}); scene changes could not be measured.",
+            "fix": "Re-export the video with a standard H.264/H.265 video track and re-run the audit.",
+        })
+    # On decode failure, skip the stagnation scan entirely (a single anchor
+    # point yields no gaps) instead of inventing one full-length static stretch.
+    cuts = parse_scene_cuts_output(proc_v.stderr, duration) if not video_decode_failed else [0.0]
     max_gap = 0.0
     for i in range(1, len(cuts)):
         gap = cuts[i] - cuts[i - 1]
@@ -455,7 +483,7 @@ def audit_video(
         ffmpeg_silence_fix = (
             f"# Optional: strip mid-video audio pauses (re-generate SRT after trimming audio)\n"
             f"ffmpeg -y -i \"{video_path}\" "
-            f"-af \"silenceremove=stop_periods=-1:stop_duration={min_silence}:stop_threshold={silence_db}dB,"
+            f"-af \"silenceremove=stop_periods=-1:stop_duration={MID_SILENCE_MIN_S}:stop_threshold={silence_db}dB,"
             f"loudnorm=I={target_lufs:.1f}:TP={target_tp:.1f}:LRA=11\" \"{video_path.stem}_tight_audio.wav\""
         )
 

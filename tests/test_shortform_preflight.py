@@ -350,5 +350,263 @@ class TestOrchestratorScoring(unittest.TestCase):
         self.assertEqual(data["version"], "1.3.1")
 
 
+class TestSafeZoneFullBleedAndCompoundClasses(unittest.TestCase):
+    """Regression (F4 residual): compound class names and full-bleed layers."""
+
+    def _report(self, name: str, text: str):
+        zones = check_safezone.load_hud_zones()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / name
+            p.write_text(text, encoding="utf-8")
+            return check_safezone.analyze_code_file(p, zones)
+
+    def test_compound_tailwind_class_names_not_flagged(self):
+        rep = self._report("Card.tsx", '<div className="border-bottom-2 card-top-4"></div>\n')
+        self.assertEqual(rep["findings"], [], f"False positives: {rep['findings']}")
+        self.assertEqual(rep["score"], 25)
+
+    def test_full_bleed_css_block_not_flagged(self):
+        css = (
+            ".bg {\n  position: absolute;\n  top: 0;\n  right: 0;\n  bottom: 0;\n  left: 0;\n}\n"
+            ".bg2 { position: fixed; top: 0px; right: 0; bottom: 0%; left: 0; }\n"
+        )
+        rep = self._report("bg.css", css)
+        self.assertEqual(rep["findings"], [], f"False positives: {rep['findings']}")
+        self.assertEqual(rep["score"], 25)
+
+    def test_full_bleed_tailwind_classes_not_flagged(self):
+        rep = self._report(
+            "Bg.tsx",
+            '<div className="absolute top-0 right-0 bottom-0 left-0"></div>\n'
+            '<div className="fixed inset-0"></div>\n',
+        )
+        self.assertEqual(rep["findings"], [], f"False positives: {rep['findings']}")
+        self.assertEqual(rep["score"], 25)
+
+    def test_partial_zero_offsets_still_flagged(self):
+        """A lone `top: 0` without the other three edges is NOT full-bleed."""
+        rep = self._report("partial.css", ".a { position: absolute; top: 0; }\n")
+        self.assertEqual([f["zone"] for f in rep["findings"]], ["top_hud_zone"])
+
+
+class TestVideoFrameAggregation(unittest.TestCase):
+    """Regression (M2): collisions from non-worst frames must not be dropped."""
+
+    def test_aggregate_merges_zones_across_frames(self):
+        reports = [
+            {"score": 16, "sampled_at_s": 0.5, "findings": [
+                {"severity": "CRITICAL", "platform": "TikTok", "zone": "bottom_hud_zone",
+                 "peak_edge_density": 0.30, "peak_contrast": 200, "detail": "d1", "fix": "f1"}]},
+            {"score": 20, "sampled_at_s": 9.0, "findings": [
+                {"severity": "HIGH", "platform": "Reels", "zone": "top_hud_zone",
+                 "peak_edge_density": 0.20, "peak_contrast": 150, "detail": "d2", "fix": "f2"}]},
+            {"score": 25, "sampled_at_s": 11.0, "findings": []},
+        ]
+        score, findings = check_safezone.aggregate_frame_findings(reports)
+        self.assertEqual({f["zone"] for f in findings}, {"bottom_hud_zone", "top_hud_zone"})
+        self.assertEqual(score, 25 - 9 - 5)
+        bottom = next(f for f in findings if f["zone"] == "bottom_hud_zone")
+        self.assertEqual(bottom["timestamps_s"], [0.5])
+
+    def test_analyze_video_report_includes_all_frames(self):
+        zones = check_safezone.load_hud_zones()
+        frame_results = iter([
+            {"severity": "CRITICAL", "platform": "TikTok", "zone": "bottom_hud_zone",
+             "peak_edge_density": 0.30, "peak_contrast": 200, "detail": "d1", "fix": "f1"},
+            {"severity": "HIGH", "platform": "Reels", "zone": "top_hud_zone",
+             "peak_edge_density": 0.20, "peak_contrast": 150, "detail": "d2", "fix": "f2"},
+        ])
+
+        def fake_image(img_path, zones_, overlay_out=None, sensitivity="medium"):
+            try:
+                finding = next(frame_results)
+                return {"module": "x", "mode": "image", "input": str(img_path),
+                        "score": 16 if finding["severity"] == "CRITICAL" else 20,
+                        "max_score": 25, "findings": [finding]}
+            except StopIteration:
+                return {"module": "x", "mode": "image", "input": str(img_path),
+                        "score": 25, "max_score": 25, "findings": []}
+
+        def fake_run(cmd, capture_output=False, text=False):
+            if "ffprobe" in cmd[0]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="12.0", stderr="")
+            Path(cmd[-1]).write_bytes(b"frame")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "clip.mp4"
+            video.write_bytes(b"fake")
+            with mock.patch.object(check_safezone.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                 mock.patch.object(check_safezone, "analyze_image_pil", side_effect=fake_image), \
+                 mock.patch.object(check_safezone.subprocess, "run", side_effect=fake_run):
+                rep = check_safezone.analyze_video(video, zones, samples=7)
+
+        self.assertEqual({f["zone"] for f in rep["findings"]}, {"bottom_hud_zone", "top_hud_zone"})
+        self.assertEqual(rep["score"], 25 - 9 - 5)
+        self.assertEqual(rep["worst_frame"]["score"], 16)
+        self.assertIn("bottom_hud_zone", rep["colliding_timestamps_by_zone"])
+        self.assertIn("top_hud_zone", rep["colliding_timestamps_by_zone"])
+
+
+class TestWheelPackaging(unittest.TestCase):
+    """Regression (M1): the built wheel must contain the skills/ tree."""
+
+    def test_wheel_includes_skill_scripts(self):
+        import importlib.util as iu
+        if iu.find_spec("setuptools") is None:
+            self.skipTest("setuptools not available")
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "wheel", str(ROOT),
+                 "--no-deps", "--no-build-isolation", "-w", td],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+            wheels = list(Path(td).glob("*.whl"))
+            self.assertEqual(len(wheels), 1)
+            import zipfile
+            names = zipfile.ZipFile(wheels[0]).namelist()
+        for expected in (
+            "skills/shortform-preflight/scripts/run_preflight.py",
+            "skills/shortform-safezone-lint/scripts/check_safezone.py",
+            "skills/shortform-safezone-lint/references/hud-zones.json",
+            "skills/retention-drop-forensics/scripts/audit_retention.py",
+            "skills/caption-readability-lint/scripts/lint_captions.py",
+            "skills/seamless-loop-engineer/scripts/check_loop.py",
+        ):
+            self.assertIn(expected, names)
+
+
+class TestCaptionEmptyAndBadInputs(unittest.TestCase):
+    """Regression (M4): empty files never score 25/25; bad inputs never traceback."""
+
+    def test_empty_cue_list_scores_zero(self):
+        rep = lint_captions.lint_cues([])
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["stats"]["total_cues"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-captions")
+
+    def test_load_cues_rejects_malformed_json_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad.json"
+            p.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lint_captions.load_cues(p)
+            q = Path(td) / "bad2.json"
+            q.write_text('[{"start": "soon", "end": 2, "text": "hi"}]', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lint_captions.load_cues(q)
+
+    def _run_lint_cli(self, name: str, content: str):
+        script = ROOT / "skills/caption-readability-lint/scripts/lint_captions.py"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / name
+            p.write_text(content, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, str(script), str(p), "--json"],
+                capture_output=True, text=True,
+            )
+
+    def test_empty_srt_cli_scores_zero(self):
+        proc = self._run_lint_cli("empty.srt", "")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["score"], 0)
+        self.assertEqual(data["stats"]["total_cues"], 0)
+        self.assertNotEqual(data["findings"], [])
+
+    def test_malformed_json_cli_no_traceback(self):
+        proc = self._run_lint_cli("bad.json", "{oops")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("error", json.loads(proc.stdout))
+
+    def test_vtt_cli_no_traceback(self):
+        proc = self._run_lint_cli("caps.vtt", "WEBVTT\n\n00:00.000 --> 00:02.000\nHello\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("error", json.loads(proc.stdout))
+
+
+class TestSafezoneCleanErrors(unittest.TestCase):
+    """Regression (M5a): corrupt images / missing --zones files fail cleanly."""
+
+    def _run_safezone_cli(self, extra_args, make_input):
+        script = ROOT / "skills/shortform-safezone-lint/scripts/check_safezone.py"
+        with tempfile.TemporaryDirectory() as td:
+            in_path = make_input(Path(td))
+            return subprocess.run(
+                [sys.executable, str(script), str(in_path), "--json", *extra_args],
+                capture_output=True, text=True,
+            )
+
+    def test_corrupt_image_no_traceback(self):
+        proc = self._run_safezone_cli([], lambda td: (td / "x.png").write_bytes(b"not an image") or td / "x.png")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("error", json.loads(proc.stdout))
+
+    def test_missing_zones_file_no_traceback(self):
+        def make(td):
+            p = td / "ok.css"
+            p.write_text(".a { top: 10px; }", encoding="utf-8")
+            return p
+        proc = self._run_safezone_cli(["--zones", "/nonexistent/hud-zones.json"], make)
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("error", json.loads(proc.stdout))
+
+
+class TestRetentionSilenceFixAndDecodeChecks(unittest.TestCase):
+    """Regression (M3 + M5b): repair threshold matches findings; decode errors surface."""
+
+    SILENCE_STDERR = (
+        "[silencedetect @ 0x1] silence_start: 5.000\n"
+        "[silencedetect @ 0x1] silence_end: 6.500 | silence_duration: 1.500\n"
+        "[Parsed_ebur128_1 @ 0x2] Summary:\n  Integrated loudness:\n    I:         -14.0 LUFS\n"
+        "  True peak:\n    Peak:       -2.0 dBFS\n"
+    )
+
+    def _audit(self, audio_rc=0, video_rc=0):
+        probe_out = json.dumps({
+            "format": {"duration": "20.0"},
+            "streams": [
+                {"codec_type": "video", "width": 1080, "height": 1920},
+                {"codec_type": "audio"},
+            ],
+        })
+
+        def fake_run(cmd, capture_output=False, text=False):
+            if "-show_format" in cmd:  # ffprobe invocation (which() is mocked to one path)
+                return subprocess.CompletedProcess(cmd, 0, stdout=probe_out, stderr="")
+            if "-vn" in cmd:
+                return subprocess.CompletedProcess(cmd, audio_rc, stdout="", stderr=self.SILENCE_STDERR)
+            return subprocess.CompletedProcess(cmd, video_rc, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "clip.mp4"
+            video.write_bytes(b"fake")
+            with mock.patch.object(audit_retention.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                 mock.patch.object(audit_retention.subprocess, "run", side_effect=fake_run):
+                return audit_retention.audit_video(video)
+
+    def test_silence_fix_uses_finding_threshold(self):
+        rep = self._audit()
+        self.assertIsNotNone(rep["ffmpeg_silence_fix"])
+        self.assertIn("stop_duration=0.65", rep["ffmpeg_silence_fix"])
+        self.assertNotIn("stop_duration=0.35", rep["ffmpeg_silence_fix"])
+        self.assertIn("mid-video-dead-air", [f["rule"] for f in rep["findings"]])
+
+    def test_audio_decode_failure_is_a_finding(self):
+        rep = self._audit(audio_rc=1)
+        self.assertIn("audio-decode-failed", [f["rule"] for f in rep["findings"]])
+
+    def test_video_decode_failure_is_a_finding_without_fake_stagnation(self):
+        rep = self._audit(video_rc=1)
+        rules = [f["rule"] for f in rep["findings"]]
+        self.assertIn("video-decode-failed", rules)
+        self.assertNotIn("visual-stagnation", rules)
+
+
 if __name__ == "__main__":
     unittest.main()

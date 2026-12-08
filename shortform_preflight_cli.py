@@ -10,6 +10,7 @@ tool with the current interpreter, forwarding all command-line arguments.
 
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 TOOLS = {
@@ -25,7 +26,8 @@ def find_script(tool: str) -> Path | None:
     skill, filename = TOOLS[tool]
     rel = Path("skills") / skill / "scripts" / filename
     candidates = [
-        Path(__file__).resolve().parent / rel,   # repository checkout / editable install
+        Path(__file__).resolve().parent / rel,   # repository checkout / editable install / wheel install (skills/ ships beside this module)
+        Path(sysconfig.get_paths()["purelib"]) / rel,  # site-packages of the running interpreter
         Path.cwd() / rel,                        # running from the package root
         Path(__file__).resolve().parent.parent / rel,
     ]

@@ -102,29 +102,48 @@ def load_cues(path: Path) -> list[Cue]:
                 parts = line[len("Dialogue:"):].split(",", 9)
                 if len(parts) < 10:
                     continue
-                start = parse_ass_time(parts[1])
-                end = parse_ass_time(parts[2])
+                try:
+                    start = parse_ass_time(parts[1])
+                    end = parse_ass_time(parts[2])
+                except ValueError:
+                    raise ValueError(
+                        f"Malformed ASS timestamp in Dialogue line {idx}: "
+                        f"start={parts[1]!r}, end={parts[2]!r} (expected H:MM:SS.cc)."
+                    ) from None
                 text = re.sub(r"\{[^}]*\}", "", parts[9]).replace("\\N", "\n").replace("\\n", "\n").strip()
                 cues.append(Cue(idx, start, end, text))
                 idx += 1
         return cues
 
     if ext == ".json":
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSON caption file: {exc}") from None
+        segments = None
+        if isinstance(data, dict) and isinstance(data.get("segments"), list):
+            segments = data["segments"]
+        elif isinstance(data, list):
+            segments = data
+        if segments is None:
+            raise ValueError("Invalid Whisper JSON: expected an object with a 'segments' list or a top-level list of segments.")
         cues = []
         idx = 1
-        if isinstance(data, dict) and "segments" in data:
-            for seg in data["segments"]:
-                text = str(seg.get("text", "")).strip()
-                if text:
-                    cues.append(Cue(idx, float(seg.get("start", 0.0)), float(seg.get("end", 0.0)), text))
-                    idx += 1
-        elif isinstance(data, list):
-            for item in data:
-                text = str(item.get("text", item.get("word", ""))).strip()
-                if text:
-                    cues.append(Cue(idx, float(item.get("start", 0.0)), float(item.get("end", 0.0)), text))
-                    idx += 1
+        for pos, seg in enumerate(segments, start=1):
+            if not isinstance(seg, dict):
+                raise ValueError(f"Invalid Whisper JSON: segment #{pos} is not an object.")
+            text = str(seg.get("text", seg.get("word", ""))).strip()
+            if not text:
+                continue
+            try:
+                start = float(seg.get("start", 0.0))
+                end = float(seg.get("end", 0.0))
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"Invalid Whisper JSON: segment #{pos} has non-numeric start/end timestamps."
+                ) from None
+            cues.append(Cue(idx, start, end, text))
+            idx += 1
         return cues
 
     raise ValueError(f"Unsupported caption format: {ext} (supported: .srt, .ass, .json)")
@@ -157,6 +176,24 @@ def lint_cues(
     findings = []
     total_chars = 0
     total_dur = 0.0
+
+    if not cues:
+        # An empty or cue-less file is a failed audit, never a perfect score:
+        # there is nothing readable to publish.
+        return {
+            "module": "caption-readability-lint",
+            "score": 0,
+            "max_score": 25,
+            "stats": {"total_cues": 0, "avg_cps": 0.0, "total_duration_s": 0.0},
+            "findings": [{
+                "severity": "CRITICAL",
+                "rule": "empty-captions",
+                "cue": 0,
+                "timestamp": "n/a",
+                "detail": "No caption cues found: the file is empty or contains no parseable timed cues.",
+                "text": "",
+            }],
+        }
 
     for i, cue in enumerate(cues):
         clean = strip_tags(cue.text)
@@ -456,7 +493,22 @@ def main():
         print(f"Error: File not found: {in_path}", file=sys.stderr)
         sys.exit(2)
 
-    cues = load_cues(in_path)
+    try:
+        cues = load_cues(in_path)
+    except (ValueError, OSError) as exc:
+        # Every input problem (malformed JSON, bad ASS timestamps, unsupported
+        # extension, unreadable file) is a clean CLI error, never a traceback.
+        if args.json:
+            print(json.dumps({
+                "module": "caption-readability-lint",
+                "score": 0,
+                "max_score": 25,
+                "error": str(exc),
+                "findings": [],
+            }, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
     report = lint_cues(cues, max_cps=args.max_cps, max_words=args.max_words)
 
     if args.fix:

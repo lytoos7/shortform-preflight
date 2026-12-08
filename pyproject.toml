@@ -23,3 +23,6 @@ seamless-loop-engineer = "shortform_preflight_cli:loop_main"
 
 [tool.setuptools]
 py-modules = ["shortform_preflight_cli"]
+
+# NOTE: the skill tree is shipped inside the wheel via the `skills` package in
+# setup.py (setuptools does not expose force-include through pyproject.toml).

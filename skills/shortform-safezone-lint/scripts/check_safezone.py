@@ -41,6 +41,60 @@ def load_hud_zones(path: Path = DEFAULT_ZONES_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_FULL_BLEED_PROPS = ("top", "right", "bottom", "left")
+
+
+def _css_prop_is_zero(chunk: str, prop: str) -> bool:
+    """True when `prop: 0` (any zero-valued length: 0, 0px, 0%, 0.0rem, ...) is declared."""
+    return re.search(
+        rf"(?<![\w-]){prop}\s*:\s*['\"]?0+(?:\.0+)?\s*(?:px|%|rem|em|vh|vw)?['\"]?(?=[;\s,'\"}}]|$)",
+        chunk,
+    ) is not None
+
+
+def _is_full_bleed_chunk(chunk: str) -> bool:
+    """
+    True when a code chunk positions an element over the ENTIRE frame:
+    position absolute/fixed plus all four edges pinned to 0 (CSS declarations,
+    a CSS `inset: 0`, or Tailwind `absolute top-0 right-0 bottom-0 left-0` /
+    `inset-0`). Such an element is a full-frame background layer by design, so
+    its zero offsets are not HUD collisions on any single side.
+    """
+    has_abs_position = (
+        re.search(r"(?<![\w-])position\s*:\s*['\"]?(?:absolute|fixed)\b", chunk) is not None
+        or re.search(r"(?<![\w-])(?:absolute|fixed)(?![\w-])", chunk) is not None
+    )
+    if not has_abs_position:
+        return False
+    if all(_css_prop_is_zero(chunk, prop) for prop in _FULL_BLEED_PROPS):
+        return True
+    if re.search(r"(?<![\w-])inset\s*:\s*['\"]?0+(?:\.0+)?\s*(?:px|%)?['\"]?(?=[;\s,'\"}]|$)", chunk):
+        return True
+    if re.search(r"(?<![\w-])inset-0(?![\w-])", chunk):
+        return True
+    return all(
+        re.search(rf"(?<![\w-]){prop}-0(?![\w-])", chunk) is not None
+        for prop in _FULL_BLEED_PROPS
+    )
+
+
+def find_full_bleed_lines(text: str, lines: list[str]) -> set[int]:
+    """1-indexed line numbers that belong to a full-bleed (full-frame) element."""
+    exempt: set[int] = set()
+    # Whole rule blocks: .bg { position: absolute; top: 0; ... } possibly multi-line,
+    # including JSX style objects {{ position: 'absolute', top: 0, ... }}.
+    for m in re.finditer(r"\{[^{}]*\}", text, re.DOTALL):
+        if _is_full_bleed_chunk(m.group(0)):
+            first = text.count("\n", 0, m.start()) + 1
+            last = text.count("\n", 0, m.end()) + 1
+            exempt.update(range(first, last + 1))
+    # Single-line declarations / class lists outside any captured block.
+    for i, line in enumerate(lines, start=1):
+        if i not in exempt and _is_full_bleed_chunk(line):
+            exempt.add(i)
+    return exempt
+
+
 def parse_canvas_arg(canvas_str: str) -> tuple[int, int]:
     m = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", canvas_str)
     if not m:
@@ -340,7 +394,9 @@ def analyze_video(
         step = (end_t - start_t) / (n - 1)
         sample_times = sorted({round(start_t + i * step, 2) for i in range(n)})
 
+    frame_reports: list[dict] = []
     worst_report = None
+    worst_score = None
     worst_frame = None
     all_colliding_timestamps: dict[str, list[float]] = {}
 
@@ -355,10 +411,12 @@ def analyze_video(
                 continue
             rep = analyze_image_pil(frame_path, zones, overlay_out=None, sensitivity=sensitivity)
             rep["sampled_at_s"] = ts
+            frame_reports.append(rep)
             for f in rep["findings"]:
                 all_colliding_timestamps.setdefault(f["zone"], []).append(ts)
             if worst_report is None or rep["score"] < worst_report["score"]:
                 worst_report = rep
+                worst_score = rep["score"]
                 worst_frame = frame_path
 
         if worst_report is None:
@@ -376,11 +434,68 @@ def analyze_video(
             analyze_image_pil(worst_frame, zones, overlay_out=overlay_out, sensitivity=sensitivity)
             worst_report["overlay_saved"] = str(overlay_out)
 
+    # Aggregate across ALL sampled frames: collisions that only appear on a
+    # non-worst frame (e.g. a bottom CTA in the final seconds) must stay in the
+    # score and the findings list, not be silently dropped with their frame.
+    merged_score, merged_findings = aggregate_frame_findings(frame_reports)
     worst_report["mode"] = "video"
     worst_report["input"] = str(video_path)
+    worst_report["findings"] = merged_findings
+    worst_report["score"] = merged_score
+    worst_report["worst_frame"] = {
+        "sampled_at_s": worst_report.get("sampled_at_s"),
+        "score": worst_score,
+    }
+    worst_report["frames_sampled"] = len(frame_reports)
     worst_report["sampled_timestamps_s"] = sample_times
     worst_report["colliding_timestamps_by_zone"] = all_colliding_timestamps
     return worst_report
+
+
+_SEVERITY_RANK = {"MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+
+
+def aggregate_frame_findings(frame_reports: list[dict]) -> tuple[int, list[dict]]:
+    """
+    Merge per-frame image findings into one video-level result.
+
+    Findings are grouped by zone: the merged entry keeps the highest severity
+    seen on any frame, the union of affected platforms, the peak edge density
+    and contrast, and every timestamp the zone collided at. The score applies
+    the image-mode penalties (CRITICAL 9 / HIGH 5 / MEDIUM 2) to the merged
+    findings, so no sampled collision is lost.
+    """
+    grouped: dict[str, dict] = {}
+    for rep in frame_reports:
+        ts = rep.get("sampled_at_s")
+        for f in rep.get("findings", []):
+            key = f.get("zone", "unknown_zone")
+            entry = grouped.get(key)
+            if entry is None:
+                entry = dict(f)
+                entry["timestamps_s"] = []
+                grouped[key] = entry
+            if _SEVERITY_RANK.get(f.get("severity"), 0) > _SEVERITY_RANK.get(entry.get("severity"), 0):
+                entry["severity"] = f["severity"]
+                entry["detail"] = f.get("detail", entry.get("detail", ""))
+                entry["fix"] = f.get("fix", entry.get("fix", ""))
+            platforms = [p.strip() for p in str(entry.get("platform", "")).split(",") if p.strip()]
+            for p in str(f.get("platform", "")).split(","):
+                p = p.strip()
+                if p and p not in platforms:
+                    platforms.append(p)
+            entry["platform"] = ", ".join(platforms)
+            if "peak_edge_density" in f:
+                entry["peak_edge_density"] = max(entry.get("peak_edge_density", 0.0), f["peak_edge_density"])
+            if "peak_contrast" in f:
+                entry["peak_contrast"] = max(entry.get("peak_contrast", 0), f["peak_contrast"])
+            if ts is not None and ts not in entry["timestamps_s"]:
+                entry["timestamps_s"].append(ts)
+
+    findings = list(grouped.values())
+    penalties = {"CRITICAL": 9, "HIGH": 5, "MEDIUM": 2}
+    score = max(0, 25 - sum(penalties.get(f.get("severity"), 2) for f in findings))
+    return score, findings
 
 
 def analyze_code_file(
@@ -421,6 +536,11 @@ def analyze_code_file(
     crit_bottom_cut = round(0.182 * canvas_h)            # ~350px on 1920h
 
     findings = []
+    # Full-bleed background layers (position absolute/fixed with all four edges
+    # at 0, or Tailwind `absolute inset-0` / `top-0 right-0 bottom-0 left-0`)
+    # cover the whole frame by design; their zero offsets are not per-side
+    # HUD collisions, so positional checks are skipped on those lines.
+    full_bleed_lines = find_full_bleed_lines(text, lines)
 
     for i, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
@@ -428,17 +548,18 @@ def analyze_code_file(
             continue
         code_line = re.sub(r"(?<!:)//.*$", "", raw_line)
         code_line = re.sub(r"/\*.*?\*/", "", code_line)
+        is_full_bleed = i in full_bleed_lines
 
         # 1. CSS / React style: bottom, top, right, left — captures full numeric+unit token cleanly.
         # The (?<![\w-]) lookbehind requires the WHOLE property name to match, so
         # `border-bottom`, `margin-bottom`, `padding-bottom`, `margin-top`, and
         # `padding-right` are never misread as `bottom` / `top` / `right`.
-        for prop, axis_px, min_req, zname in [
+        for prop, axis_px, min_req, zname in ([] if is_full_bleed else [
             ("bottom", canvas_h, min_bottom_margin, "bottom_hud_zone"),
             ("top", canvas_h, min_top_margin, "top_hud_zone"),
             ("right", canvas_w, min_right_margin, "right_hud_zone"),
             ("left", canvas_w, min_left_margin, "left_hud_zone"),
-        ]:
+        ]):
             # Match full token including any trailing unit characters so "40rem" is NEVER truncated to "40"
             for m_prop in re.finditer(rf"(?<![\w-]){prop}\s*:\s*(['\"]?\d+(?:\.\d+)?\s*[a-zA-Z%]*['\"]?)", code_line):
                 raw_tok = m_prop.group(1).strip()
@@ -464,7 +585,12 @@ def analyze_code_file(
         # bottom-[12%], top-8, right-4, left-2. Padding utilities (pb-*, pt-*, pr-*, pl-*)
         # describe inner spacing, not element position, so they are intentionally NOT
         # flagged as HUD collisions.
-        for tw_match in re.finditer(r"\b(bottom|top|right|left)-(\[[^\]]+\]|\d+(?:\.\d+)?)(?![\w-])", code_line):
+        # The (?<![\w-]) lookbehind (same guard as the CSS check above) keeps
+        # compound class names such as `border-bottom-2` or `card-top-4` from
+        # being misread as the positional utilities `bottom-2` / `top-4`:
+        # \b alone matches right after a hyphen, because `-` is a non-word char.
+        tw_iter = () if is_full_bleed else re.finditer(r"(?<![\w-])(bottom|top|right|left)-(\[[^\]]+\]|\d+(?:\.\d+)?)(?![\w-])", code_line)
+        for tw_match in tw_iter:
             prefix, val_token = tw_match.group(1), tw_match.group(2)
             prop = prefix
             axis_px = canvas_w if prop in ("right", "left") else canvas_h
@@ -585,14 +711,20 @@ def main():
     if not in_path.exists():
         fail(f"File not found: {in_path}")
 
-    zones = load_hud_zones(Path(args.zones))
+    try:
+        zones = load_hud_zones(Path(args.zones))
+    except (OSError, ValueError) as exc:
+        fail(f"Could not load HUD zones file '{args.zones}': {exc}")
     ext = in_path.suffix.lower()
     overlay_out = Path(args.overlay) if args.overlay else None
 
     if ext in IMAGE_EXTS:
         if not HAS_PIL:
             fail("Pillow is required for image mode (`pip install Pillow`).")
-        report = analyze_image_pil(in_path, zones, overlay_out=overlay_out, sensitivity=args.sensitivity)
+        try:
+            report = analyze_image_pil(in_path, zones, overlay_out=overlay_out, sensitivity=args.sensitivity)
+        except (OSError, ValueError) as exc:
+            fail(f"Could not read image '{in_path}': {exc}")
     elif ext in VIDEO_EXTS:
         report = analyze_video(in_path, zones, overlay_out=overlay_out, samples=args.samples, sensitivity=args.sensitivity)
     elif ext in CODE_EXTS:
