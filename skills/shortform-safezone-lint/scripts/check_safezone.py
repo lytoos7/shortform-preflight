@@ -582,14 +582,19 @@ def analyze_code_file(
                     })
 
         # 2. Tailwind CSS positional classes: bottom-10, bottom-[40rem], bottom-[180px],
-        # bottom-[12%], top-8, right-4, left-2. Padding utilities (pb-*, pt-*, pr-*, pl-*)
-        # describe inner spacing, not element position, so they are intentionally NOT
-        # flagged as HUD collisions.
+        # bottom-[12%], top-8, right-4, left-2, and fractional classes top-1/2,
+        # bottom-1/3, right-1/4 (a fraction of the corresponding canvas axis).
+        # Padding utilities (pb-*, pt-*, pr-*, pl-*) describe inner spacing, not
+        # element position, so they are intentionally NOT flagged as HUD collisions.
         # The (?<![\w-]) lookbehind (same guard as the CSS check above) keeps
         # compound class names such as `border-bottom-2` or `card-top-4` from
         # being misread as the positional utilities `bottom-2` / `top-4`:
         # \b alone matches right after a hyphen, because `-` is a non-word char.
-        tw_iter = () if is_full_bleed else re.finditer(r"(?<![\w-])(bottom|top|right|left)-(\[[^\]]+\]|\d+(?:\.\d+)?)(?![\w-])", code_line)
+        # The fraction alternative must come before the plain number, and the
+        # trailing lookahead must also exclude "/", otherwise `top-1/2` is
+        # truncated to `top-1` (4px) and standard centering layouts are
+        # false-flagged as HUD collisions.
+        tw_iter = () if is_full_bleed else re.finditer(r"(?<![\w-])(bottom|top|right|left)-(\[[^\]]+\]|\d+/\d+|\d+(?:\.\d+)?)(?![\w/-])", code_line)
         for tw_match in tw_iter:
             prefix, val_token = tw_match.group(1), tw_match.group(2)
             prop = prefix
@@ -599,6 +604,15 @@ def analyze_code_file(
             if val_token.startswith("[") and val_token.endswith("]"):
                 inner = val_token[1:-1]
                 px_val = parse_css_length_to_px(inner, axis_px, canvas_w, canvas_h, root_font_size)
+            elif "/" in val_token:
+                # Fractional class: position is (num / den) of the axis length,
+                # e.g. top-1/2 = 50% of canvas height, bottom-1/4 = 25% of height.
+                try:
+                    num_s, den_s = val_token.split("/", 1)
+                    den = float(den_s)
+                    px_val = (float(num_s) / den) * axis_px if den else None
+                except ValueError:
+                    px_val = None
             else:
                 try:
                     # Standard Tailwind spacing scale: 1 unit = 0.25rem = root_font_size / 4

@@ -389,6 +389,46 @@ class TestSafeZoneFullBleedAndCompoundClasses(unittest.TestCase):
         self.assertEqual([f["zone"] for f in rep["findings"]], ["top_hud_zone"])
 
 
+class TestSafeZoneTailwindFractions(unittest.TestCase):
+    """Regression (round-3 major): fractional Tailwind positional classes
+    (top-1/2, bottom-1/4, ...) are fractions of the canvas axis, NOT spacing
+    units. The old regex stopped at "/", reading `top-1/2` as `top-1` (4px)
+    and false-flagging standard centering layouts as HIGH/CRITICAL."""
+
+    def _report(self, name: str, text: str):
+        zones = check_safezone.load_hud_zones()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / name
+            p.write_text(text, encoding="utf-8")
+            return check_safezone.analyze_code_file(p, zones)
+
+    def test_fractional_centering_layout_not_flagged(self):
+        rep = self._report(
+            "Center.tsx",
+            '<div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2">Hi</div>\n',
+        )
+        self.assertEqual(rep["findings"], [], f"False positives: {rep['findings']}")
+        self.assertEqual(rep["score"], 25)
+
+    def test_fraction_inside_bottom_hud_zone_still_flagged(self):
+        """bottom-1/4 = 25% of 1920 = 480px < 538px required bottom margin."""
+        rep = self._report(
+            "Low.tsx",
+            '<div className="absolute bottom-1/4">Caption</div>\n',
+        )
+        self.assertEqual([f["zone"] for f in rep["findings"]], ["bottom_hud_zone"])
+        self.assertEqual(rep["findings"][0]["severity"], "HIGH")
+
+    def test_fraction_outside_bottom_hud_zone_not_flagged(self):
+        """bottom-1/3 = 33.3% of 1920 = 640px >= 538px required bottom margin."""
+        rep = self._report(
+            "Ok.tsx",
+            '<div className="absolute bottom-1/3">Caption</div>\n',
+        )
+        self.assertEqual(rep["findings"], [], f"False positives: {rep['findings']}")
+        self.assertEqual(rep["score"], 25)
+
+
 class TestVideoFrameAggregation(unittest.TestCase):
     """Regression (M2): collisions from non-worst frames must not be dropped."""
 
