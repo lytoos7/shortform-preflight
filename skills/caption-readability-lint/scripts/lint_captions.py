@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-caption-readability-lint (v1.3.1): Zero-dependency linter & auto-fixer for
+caption-readability-lint (v1.3.2): Zero-dependency linter & auto-fixer for
 short-form subtitles (.srt, .ass, and Whisper .json).
 
 Features:
@@ -490,7 +490,18 @@ def main():
 
     in_path = Path(args.input)
     if not in_path.exists():
-        print(f"Error: File not found: {in_path}", file=sys.stderr)
+        # Same clean-error contract as unreadable/malformed input below:
+        # JSON error report when --json was requested, never a bare stderr line.
+        if args.json:
+            print(json.dumps({
+                "module": "caption-readability-lint",
+                "score": 0,
+                "max_score": 25,
+                "error": f"File not found: {in_path}",
+                "findings": [],
+            }, indent=2))
+        else:
+            print(f"Error: File not found: {in_path}", file=sys.stderr)
         sys.exit(2)
 
     try:

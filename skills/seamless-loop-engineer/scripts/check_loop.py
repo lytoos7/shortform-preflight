@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-seamless-loop-engineer (v1.3.1): Audits end-to-start visual/audio loop seams via
+seamless-loop-engineer (v1.3.2): Audits end-to-start visual/audio loop seams via
 ffmpeg (RGB24 color + luminance delta, head/tail PCM silence, RMS jump) and checks
 scripts/subtitles for narrative loop bridges vs outro cliches.
 """
@@ -279,11 +279,17 @@ def audit_video_seam(video_path: Path) -> dict:
             "detail": "Video has no audio stream, so head/tail silence and click checks at the loop seam could not be measured.",
             "fix": "Add an audio track (music/voiceover) that runs continuously across the loop point, then re-run.",
         })
-    elif len(p_head.stdout) < 320 or len(p_tail.stdout) < 320:
+    elif p_head.returncode != 0 or p_tail.returncode != 0 or len(p_head.stdout) < 320 or len(p_tail.stdout) < 320:
+        # A non-zero FFmpeg exit code means the decode failed even when some
+        # PCM bytes were produced before the failure; the byte-count check
+        # alone would miss that, so the returncode is authoritative.
         findings.append({
             "severity": "HIGH",
             "rule": "audio-decode-failed",
-            "detail": "FFmpeg could not decode audio at the loop seam even though the video has an audio stream; the audio seam was not measured.",
+            "detail": (
+                "FFmpeg could not decode audio at the loop seam even though the video has an audio stream "
+                f"(head exit code {p_head.returncode}, tail exit code {p_tail.returncode}); the audio seam was not measured."
+            ),
             "fix": "Re-encode the audio track (e.g., AAC 192k) and re-run the audit.",
         })
     else:
@@ -385,7 +391,7 @@ def build_loop_report(video_path: Path | None = None, script_path: Path | None =
 def main():
     parser = argparse.ArgumentParser(description="Audit short-form loop transitions (video seam and/or script bridge).")
     parser.add_argument("--video", help="Path to video file (.mp4/.mov)")
-    parser.add_argument("--script", help="Path to .srt or .txt script")
+    parser.add_argument("--script", help="Path to .srt, .ass, Whisper .json, or .txt script")
     parser.add_argument("--json", action="store_true", help="Output JSON report")
     args = parser.parse_args()
 
@@ -395,12 +401,24 @@ def main():
     vp = Path(args.video) if args.video else None
     sp = Path(args.script) if args.script else None
 
+    def fail(message: str):
+        """Exit with code 2, emitting a JSON error report when --json was requested."""
+        if args.json:
+            print(json.dumps({
+                "module": "seamless-loop-engineer",
+                "score": 0,
+                "max_score": 20,
+                "error": message,
+                "findings": [],
+            }, indent=2))
+        else:
+            print(f"Error: {message}", file=sys.stderr)
+        sys.exit(2)
+
     if vp and not vp.exists():
-        print(f"Error: File not found: {vp}", file=sys.stderr)
-        sys.exit(2)
+        fail(f"File not found: {vp}")
     if sp and not sp.exists():
-        print(f"Error: File not found: {sp}", file=sys.stderr)
-        sys.exit(2)
+        fail(f"File not found: {sp}")
 
     report = build_loop_report(video_path=vp, script_path=sp)
 

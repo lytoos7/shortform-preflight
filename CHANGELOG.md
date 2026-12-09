@@ -5,6 +5,59 @@ All notable changes to `shortform-preflight` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-09
+
+### Fixed
+- Safe-zone code lint now measures negative offsets instead of skipping
+  them: Tailwind negative utilities (`-bottom-4`, `-top-8`, fractional and
+  arbitrary-value forms) and CSS declarations (`bottom: -20px`) are
+  evaluated as negative pixel values, so elements pushed into a HUD zone
+  are flagged. Negative non-positional utilities (`-mt-4`,
+  `-translate-x-1/2`) and compound names are still never misread.
+- Visual safe-zone analysis under-reported edge density in narrow zones:
+  block density now divides by the pixels actually counted instead of the
+  full block size, so the ~15px-wide `left_edge` zone is as sensitive as
+  every other zone (~1.6x correction).
+- Empty inputs are scored consistently across pillars: an empty
+  `.srt`/`.ass`/Whisper `.json` now scores 0/30 with a CRITICAL
+  `empty-captions` finding in `retention-drop-forensics` (matching
+  `caption-readability-lint`'s 0/25 CRITICAL), and an empty `.txt` script
+  scores 0/30 with a CRITICAL `empty-script` finding instead of passing
+  silently at 30/30.
+- All sub-CLIs now honour the `--json` error contract for missing input
+  files: `lint_captions.py`, `audit_retention.py`, and `check_loop.py`
+  print a structured JSON error report and exit 2, matching
+  `check_safezone.py`.
+- `seamless-loop-engineer` audio seam check now treats a non-zero FFmpeg
+  exit code as an audio decode failure even when partial PCM output was
+  produced (previously only a byte-count threshold was checked).
+- CLI help for `--script` (`check_loop.py`, `run_preflight.py`) now lists
+  all supported script formats: `.srt`, `.ass`, Whisper `.json`, and `.txt`.
+
+### Added
+- Regression coverage for all of the above, plus an explicit
+  `bottom-10` → CRITICAL assertion locking the standard Tailwind spacing
+  branch against regressions.
+
+### Changed (post-1.3.1 hardening, previously unreleased)
+- Packaging: the built wheel now includes the full `skills/` tree
+  (scripts, references, and SKILL.md files), verified by a wheel-content
+  regression test and an isolated-install check.
+- Safe-zone video analysis aggregates findings across ALL sampled frames
+  (peak severity, merged platforms, every colliding timestamp) instead of
+  scoring only the single worst frame.
+- Full-bleed background layers (`position: absolute/fixed` with all four
+  edges at 0, CSS `inset: 0`, Tailwind `absolute inset-0` /
+  `top-0 right-0 bottom-0 left-0`) are exempt from per-side offset
+  findings; compound class names (`border-bottom-2`, `card-top-4`) are
+  never misread as positional utilities.
+- Fractional Tailwind positional classes (`top-1/2`, `bottom-1/4`, ...)
+  are evaluated as fractions of the canvas axis instead of spacing units,
+  so standard centering layouts pass cleanly while genuinely low
+  fractions are still flagged.
+- Licensing aligned to the Lytoos Commercial License with per-buyer
+  scope (one buyer, that buyer's own projects); no MIT text remains.
+
 ## [1.3.1] - 2026-12-04
 
 ### Fixed

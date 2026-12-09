@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-retention-drop-forensics (v1.3.1): Audits short-form videos (.mp4/.mov) via
+retention-drop-forensics (v1.3.2): Audits short-form videos (.mp4/.mov) via
 ffmpeg/ffprobe for hook dead air, mid-video silence gaps, style-aware visual
 stagnation, and audio loudness/true-peak targets. Also supports pre-render
 pacing audits on .srt, .ass, Whisper .json, and .txt scripts.
@@ -231,13 +231,17 @@ def audit_script_pacing(script_path: Path) -> dict:
         else:
             cues = parse_whisper_cues(raw)
         if not cues:
+            # An empty subtitle file is a hard failure, scored exactly like
+            # caption-readability-lint scores it: 0 with a CRITICAL finding.
             return {
                 "module": "retention-drop-forensics",
                 "mode": f"script-{suffix[1:]}",
-                "score": 15,
+                "input": str(script_path),
+                "score": 0,
                 "max_score": 30,
+                "stats": {},
                 "findings": [{
-                    "severity": "HIGH",
+                    "severity": "CRITICAL",
                     "rule": "empty-captions",
                     "detail": "No valid subtitle cues found.",
                     "fix": "Check that the file is a valid subtitle file with at least one timed cue, then re-run.",
@@ -284,6 +288,25 @@ def audit_script_pacing(script_path: Path) -> dict:
                 "fix": "Cut filler words and tighten pauses to raise energy.",
             })
     else:
+        if not raw.strip():
+            # An empty plain-text script has no hook and no pacing to audit;
+            # it must not sail through with a perfect score.
+            return {
+                "module": "retention-drop-forensics",
+                "mode": "script",
+                "input": str(script_path),
+                "score": 0,
+                "max_score": 30,
+                "stats": {"total_words": 0, "estimated_duration_s": 0.0},
+                "findings": [{
+                    "severity": "CRITICAL",
+                    "rule": "empty-script",
+                    "timestamp": "full script",
+                    "detail": "Script file is empty; there is no hook or pacing to audit.",
+                    "fix": "Write the script first (110-165 words for a 45-60s short), then re-run.",
+                }],
+                "ffmpeg_fix": None,
+            }
         words = raw.split()
         first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
         stats = {"total_words": len(words), "estimated_duration_s": round(len(words) / 2.6, 1)}
@@ -527,11 +550,24 @@ def main():
     if not args.video and not args.script:
         parser.error("Provide a video path or --script <file.srt/.txt>.")
 
+    def fail(message: str):
+        """Exit with code 2, emitting a JSON error report when --json was requested."""
+        if args.json:
+            print(json.dumps({
+                "module": "retention-drop-forensics",
+                "score": 0,
+                "max_score": 30,
+                "error": message,
+                "findings": [],
+            }, indent=2))
+        else:
+            print(f"Error: {message}", file=sys.stderr)
+        sys.exit(2)
+
     if args.video:
         vpath = Path(args.video)
         if not vpath.exists():
-            print(f"Error: File not found: {vpath}", file=sys.stderr)
-            sys.exit(2)
+            fail(f"File not found: {vpath}")
         report = audit_video(
             vpath,
             style=args.style,
@@ -543,8 +579,7 @@ def main():
     else:
         spath = Path(args.script)
         if not spath.exists():
-            print(f"Error: File not found: {spath}", file=sys.stderr)
-            sys.exit(2)
+            fail(f"File not found: {spath}")
         report = audit_script_pacing(spath)
 
     if args.json:

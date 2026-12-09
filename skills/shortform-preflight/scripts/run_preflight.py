@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-shortform-preflight (v1.3.1): Unified 4-pillar pre-upload auditor (strictly 0-100)
+shortform-preflight (v1.3.2): Unified 4-pillar pre-upload auditor (strictly 0-100)
 combining safe-zone, retention/audio, caption readability, and loop smoothness.
 """
 
@@ -123,7 +123,7 @@ def main():
     parser.add_argument("--image", help="Path to 9:16 preview frame (.png/.jpg)")
     parser.add_argument("--code", help="Path to Remotion/Tailwind/HTML/CSS/SVG template file")
     parser.add_argument("--captions", help="Path to .srt, .ass, or Whisper .json subtitle file")
-    parser.add_argument("--script", help="Path to .txt or .srt script (defaults to --captions if omitted)")
+    parser.add_argument("--script", help="Path to .srt, .ass, Whisper .json, or .txt script (defaults to --captions if omitted)")
     parser.add_argument("--style", choices=["talking-head", "documentary", "fast-cut"], default="documentary",
                         help="Video pacing style preset (default: documentary)")
     parser.add_argument("--target-lufs", type=float, default=-14.0, help="Target integrated loudness in LUFS (default: -14.0)")
@@ -236,7 +236,7 @@ def main():
         verdict = "READY TO PUBLISH"
 
     summary = {
-        "version": "1.3.1",
+        "version": "1.3.2",
         "overall_score": normalized_score,
         "raw_points": f"{earned}/{possible}",
         "verdict": verdict,

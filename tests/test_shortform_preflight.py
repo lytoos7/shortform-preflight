@@ -188,6 +188,20 @@ class TestSafeZoneLint(unittest.TestCase):
         self.assertIn("left_hud_zone", zones_hit)
         self.assertEqual(len(rep["findings"]), 3)
 
+    def test_tailwind_bottom_10_spacing_is_critical(self):
+        """Explicit assertion (v1.3.2 item 7): the standard Tailwind spacing
+        branch stays locked — bottom-10 = 10 * 4px = 40px, deep inside the
+        bottom HUD cut-off (< 349px), so it must be CRITICAL."""
+        zones = check_safezone.load_hud_zones()
+        tsx = 'export const C = () => <footer className="bottom-10">Caption</footer>;\n'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "C.tsx"
+            p.write_text(tsx, encoding="utf-8")
+            rep = check_safezone.analyze_code_file(p, zones)
+
+        self.assertEqual([f["zone"] for f in rep["findings"]], ["bottom_hud_zone"])
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
     def test_clean_image_passes(self):
         if not check_safezone.HAS_PIL:
             self.skipTest("Pillow not installed")
@@ -347,7 +361,7 @@ class TestOrchestratorScoring(unittest.TestCase):
         self.assertEqual(possible, 100)
         self.assertGreaterEqual(data["overall_score"], 0)
         self.assertLessEqual(data["overall_score"], 100)
-        self.assertEqual(data["version"], "1.3.1")
+        self.assertEqual(data["version"], "1.3.2")
 
 
 class TestSafeZoneFullBleedAndCompoundClasses(unittest.TestCase):
@@ -646,6 +660,176 @@ class TestRetentionSilenceFixAndDecodeChecks(unittest.TestCase):
         rules = [f["rule"] for f in rep["findings"]]
         self.assertIn("video-decode-failed", rules)
         self.assertNotIn("visual-stagnation", rules)
+
+
+class TestSafeZoneNegativeOffsets(unittest.TestCase):
+    """Regression (v1.3.2 item 1): negative offsets push elements INTO the
+    HUD zones; the linter must measure them instead of skipping them."""
+
+    def _report(self, name: str, text: str):
+        zones = check_safezone.load_hud_zones()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / name
+            p.write_text(text, encoding="utf-8")
+            return check_safezone.analyze_code_file(p, zones)
+
+    def test_negative_tailwind_offsets_flagged(self):
+        rep = self._report(
+            "Neg.tsx",
+            '<div className="-bottom-4">A</div>\n'
+            '<div className="-top-8">B</div>\n',
+        )
+        by_zone = {f["zone"]: f for f in rep["findings"]}
+        # -bottom-4 = -16px: past the bottom edge, under the 349px CRITICAL cut.
+        self.assertEqual(by_zone["bottom_hud_zone"]["severity"], "CRITICAL")
+        # -top-8 = -32px: inside the top HUD zone.
+        self.assertEqual(by_zone["top_hud_zone"]["severity"], "HIGH")
+
+    def test_negative_css_offsets_flagged(self):
+        rep = self._report("neg.css", ".a { bottom: -20px; }\n.b { left: -5%; }\n")
+        by_zone = {f["zone"]: f for f in rep["findings"]}
+        self.assertEqual(by_zone["bottom_hud_zone"]["severity"], "CRITICAL")
+        self.assertEqual(by_zone["left_hud_zone"]["severity"], "HIGH")
+
+    def test_negative_non_positional_utilities_not_flagged(self):
+        """Negative margins and translate utilities are not positional offsets."""
+        rep = self._report(
+            "Safe.tsx",
+            '<div className="-mt-4 -mb-2 -translate-x-1/2 -translate-y-1/2">Ok</div>\n',
+        )
+        self.assertEqual(rep["findings"], [], f"False positives: {rep['findings']}")
+        rep_css = self._report("safe.css", ".a { margin-bottom: -20px; margin-top: -8px; }\n")
+        self.assertEqual(rep_css["findings"], [], f"False positives: {rep_css['findings']}")
+
+
+class TestEmptyScriptScoring(unittest.TestCase):
+    """Regression (v1.3.2 item 2): empty scripts score 0 with a CRITICAL
+    finding in retention-drop-forensics, matching caption-readability-lint."""
+
+    def _pacing(self, name: str, content: str):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / name
+            p.write_text(content, encoding="utf-8")
+            return audit_retention.audit_script_pacing(p)
+
+    def test_empty_srt_scores_zero_critical(self):
+        rep = self._pacing("empty.srt", "")
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-captions")
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+    def test_empty_whisper_json_scores_zero_critical(self):
+        rep = self._pacing("empty.json", '{"segments": []}')
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-captions")
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+    def test_empty_txt_scores_zero_critical(self):
+        rep = self._pacing("empty.txt", "")
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-script")
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+    def test_whitespace_only_txt_scores_zero_critical(self):
+        rep = self._pacing("blank.txt", "   \n\n  \n")
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-script")
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+
+class TestJsonFileNotFoundConsistency(unittest.TestCase):
+    """Regression (v1.3.2 item 3): every sub-CLI emits a structured JSON
+    error report for a missing input file when --json is passed
+    (exit code 2, no traceback), matching check_safezone.py."""
+
+    def _run_missing(self, script_rel: str, args_template: list[str]):
+        script = ROOT / script_rel
+        with tempfile.TemporaryDirectory() as td:
+            missing = str(Path(td) / "nope.srt")
+            cmd = [sys.executable, str(script)] + [a.replace("{MISSING}", missing) for a in args_template] + ["--json"]
+            return subprocess.run(cmd, capture_output=True, text=True)
+
+    def _assert_json_error(self, proc):
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("error", json.loads(proc.stdout))
+
+    def test_lint_captions_missing_file_json(self):
+        proc = self._run_missing(
+            "skills/caption-readability-lint/scripts/lint_captions.py", ["{MISSING}"])
+        self._assert_json_error(proc)
+
+    def test_audit_retention_missing_script_json(self):
+        proc = self._run_missing(
+            "skills/retention-drop-forensics/scripts/audit_retention.py", ["--script", "{MISSING}"])
+        self._assert_json_error(proc)
+
+    def test_check_loop_missing_script_json(self):
+        proc = self._run_missing(
+            "skills/seamless-loop-engineer/scripts/check_loop.py", ["--script", "{MISSING}"])
+        self._assert_json_error(proc)
+
+
+class TestLoopAudioDecodeReturncode(unittest.TestCase):
+    """Regression (v1.3.2 item 4): a non-zero FFmpeg exit code means the
+    audio decode failed even when partial PCM bytes were produced; the old
+    byte-count-only check missed that case."""
+
+    TONE_PCM = b"\xff\x3f" * 16000  # 1s of loud mono PCM: no silence, plenty of bytes
+
+    def _seam(self, head_rc: int):
+        probe_out = json.dumps({
+            "format": {"duration": "10.0"},
+            "streams": [{"codec_type": "video"}, {"codec_type": "audio"}],
+        })
+
+        def fake_run(cmd, capture_output=False, text=False):
+            if "-show_format" in cmd:  # ffprobe invocation
+                return subprocess.CompletedProcess(cmd, 0, stdout=probe_out, stderr="")
+            if "rawvideo" in cmd:  # seam frame extracts
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"\x80" * 12288, stderr=b"")
+            if "-sseof" in cmd:  # tail audio extract
+                return subprocess.CompletedProcess(cmd, 0, stdout=self.TONE_PCM, stderr=b"")
+            # head audio extract: full-length output, caller-chosen exit code
+            return subprocess.CompletedProcess(cmd, head_rc, stdout=self.TONE_PCM, stderr=b"")
+
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "clip.mp4"
+            video.write_bytes(b"fake")
+            with mock.patch.object(check_loop.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                 mock.patch.object(check_loop.subprocess, "run", side_effect=fake_run):
+                return check_loop.audit_video_seam(video)
+
+    def test_failed_head_decode_flagged_despite_full_output(self):
+        rep = self._seam(head_rc=1)
+        self.assertIn("audio-decode-failed", [f["rule"] for f in rep["findings"]])
+
+    def test_clean_decode_not_flagged(self):
+        rep = self._seam(head_rc=0)
+        self.assertEqual(rep["findings"], [])
+
+
+class TestLeftEdgeDensityDenominator(unittest.TestCase):
+    """Regression (v1.3.2 item 5): the left_edge zone is ~15px wide at
+    analysis scale vs the 24px sampling block; dividing by the full block
+    area under-reported its density by ~1.6x and missed collisions."""
+
+    def test_left_edge_activity_detected(self):
+        if not check_safezone.HAS_PIL:
+            self.skipTest("Pillow not installed")
+        from PIL import Image, ImageDraw
+        zones = check_safezone.load_hud_zones()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "leftedge.png"
+            img = Image.new("RGB", (1080, 1920), (255, 255, 255))
+            draw = ImageDraw.Draw(img)
+            # High-contrast vertical stripes confined to the left strip
+            # (strip is 0..60px at full res); the rest of the frame is flat.
+            draw.rectangle([0, 0, 15, 1919], fill=(0, 0, 0))
+            draw.rectangle([32, 0, 47, 1919], fill=(0, 0, 0))
+            img.save(p)
+            rep = check_safezone.analyze_image_pil(p, zones, sensitivity="high")
+        self.assertIn("left_hud_zone", {f["zone"] for f in rep["findings"]})
 
 
 if __name__ == "__main__":

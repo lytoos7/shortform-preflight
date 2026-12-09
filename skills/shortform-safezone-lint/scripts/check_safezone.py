@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-shortform-safezone-lint (v1.3.1): Audits 9:16 images, videos (via ffmpeg),
+shortform-safezone-lint (v1.3.2): Audits 9:16 images, videos (via ffmpeg),
 and Remotion/Tailwind/HTML/CSS/SVG templates for UI overlay collisions across
 Instagram Reels, YouTube Shorts, and TikTok.
 
@@ -73,7 +73,7 @@ def _is_full_bleed_chunk(chunk: str) -> bool:
     if re.search(r"(?<![\w-])inset-0(?![\w-])", chunk):
         return True
     return all(
-        re.search(rf"(?<![\w-]){prop}-0(?![\w-])", chunk) is not None
+        re.search(rf"(?<![\w-])-?{prop}-0(?![\w-])", chunk) is not None
         for prop in _FULL_BLEED_PROPS
     )
 
@@ -141,7 +141,7 @@ def parse_css_length_to_px(
     Returns None for unsupported or unknown units so they are never misread as px.
     """
     token = raw_val.strip().strip("'\"")
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([a-zA-Z%]*)", token)
+    m = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*)", token)
     if not m:
         return None
 
@@ -226,7 +226,12 @@ def analyze_image_pil(
                                 lo = v
                             if v > hi:
                                 hi = v
-                    bd = cnt / (bw * bh)
+                    # Divide by the pixels actually counted, not bw * bh: blocks
+                    # are clipped at zone edges, and narrow zones (left_edge is
+                    # ~15px wide vs the 24px block) would otherwise under-report
+                    # density by ~1.6x and miss real collisions.
+                    block_area = max(1, (min(x2, bx + bw) - bx) * (min(y2, by + bh) - by))
+                    bd = cnt / block_area
                     contrast = hi - lo
                     if contrast >= preset["contrast_min"] and bd > best_block_density:
                         best_block_density = bd
@@ -560,8 +565,10 @@ def analyze_code_file(
             ("right", canvas_w, min_right_margin, "right_hud_zone"),
             ("left", canvas_w, min_left_margin, "left_hud_zone"),
         ]):
-            # Match full token including any trailing unit characters so "40rem" is NEVER truncated to "40"
-            for m_prop in re.finditer(rf"(?<![\w-]){prop}\s*:\s*(['\"]?\d+(?:\.\d+)?\s*[a-zA-Z%]*['\"]?)", code_line):
+            # Match full token including any trailing unit characters so "40rem" is NEVER truncated to "40".
+            # A leading "-" is part of the value: `bottom: -20px` pushes the element
+            # INTO the HUD zone, so negative offsets must be measured, not skipped.
+            for m_prop in re.finditer(rf"(?<![\w-]){prop}\s*:\s*(['\"]?-?\d+(?:\.\d+)?\s*[a-zA-Z%]*['\"]?)", code_line):
                 raw_tok = m_prop.group(1).strip()
                 px_val = parse_css_length_to_px(raw_tok, axis_px, canvas_w, canvas_h, root_font_size)
                 if px_val is not None and px_val < min_req:
@@ -594,9 +601,14 @@ def analyze_code_file(
         # trailing lookahead must also exclude "/", otherwise `top-1/2` is
         # truncated to `top-1` (4px) and standard centering layouts are
         # false-flagged as HUD collisions.
-        tw_iter = () if is_full_bleed else re.finditer(r"(?<![\w-])(bottom|top|right|left)-(\[[^\]]+\]|\d+/\d+|\d+(?:\.\d+)?)(?![\w/-])", code_line)
+        # The optional leading "-" is Tailwind's negative utility prefix
+        # (`-bottom-4` = bottom: -16px): the element is pushed INTO the HUD
+        # zone, so the value is negated before comparison. The lookbehind sits
+        # before the "-", so compound names (`border-bottom-2`) and negative
+        # non-positional utilities (`-mt-4`, `-translate-x-1/2`) never match.
+        tw_iter = () if is_full_bleed else re.finditer(r"(?<![\w-])(-)?(bottom|top|right|left)-(\[[^\]]+\]|\d+/\d+|\d+(?:\.\d+)?)(?![\w/-])", code_line)
         for tw_match in tw_iter:
-            prefix, val_token = tw_match.group(1), tw_match.group(2)
+            neg_sign, prefix, val_token = tw_match.group(1), tw_match.group(2), tw_match.group(3)
             prop = prefix
             axis_px = canvas_w if prop in ("right", "left") else canvas_h
             min_req = {"bottom": min_bottom_margin, "top": min_top_margin, "right": min_right_margin, "left": min_left_margin}[prop]
@@ -620,6 +632,9 @@ def analyze_code_file(
                 except ValueError:
                     px_val = None
 
+            if px_val is not None and neg_sign:
+                px_val = -px_val
+
             if px_val is not None and px_val < min_req:
                 sev = "CRITICAL" if (prop == "bottom" and px_val < crit_bottom_cut) else "HIGH"
                 rec_px = min_req + max(10, round(0.01 * axis_px))
@@ -629,7 +644,7 @@ def analyze_code_file(
                     "zone": f"{prop}_hud_zone",
                     "line": i,
                     "detail": (
-                        f"Tailwind class `{prefix}-{val_token}` (~{px_val:.0f}px on {canvas_w}x{canvas_h} canvas) "
+                        f"Tailwind class `{neg_sign or ''}{prefix}-{val_token}` (~{px_val:.0f}px on {canvas_w}x{canvas_h} canvas) "
                         f"enters the {prop} HUD zone (requires >= {min_req}px)."
                     ),
                     "snippet": raw_line.strip(),
