@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-retention-drop-forensics (v1.3.2): Audits short-form videos (.mp4/.mov) via
+retention-drop-forensics (v1.3.3): Audits short-form videos (.mp4/.mov) via
 ffmpeg/ffprobe for hook dead air, mid-video silence gaps, style-aware visual
 stagnation, and audio loudness/true-peak targets. Also supports pre-render
 pacing audits on .srt, .ass, Whisper .json, and .txt scripts.
@@ -208,6 +208,10 @@ def parse_whisper_cues(text: str) -> list[tuple[float, float, str]]:
         if not isinstance(seg, dict):
             continue
         body = str(seg.get("text", seg.get("word", ""))).strip()
+        if not body:
+            # Match caption-readability-lint: text-less segments are not
+            # cues, so a file of only empty segments reads as empty.
+            continue
         try:
             start = float(seg.get("start", 0.0))
             end = float(seg.get("end", 0.0))
@@ -235,7 +239,7 @@ def audit_script_pacing(script_path: Path) -> dict:
             # caption-readability-lint scores it: 0 with a CRITICAL finding.
             return {
                 "module": "retention-drop-forensics",
-                "mode": f"script-{suffix[1:]}",
+                "mode": "script",
                 "input": str(script_path),
                 "score": 0,
                 "max_score": 30,
@@ -243,6 +247,7 @@ def audit_script_pacing(script_path: Path) -> dict:
                 "findings": [{
                     "severity": "CRITICAL",
                     "rule": "empty-captions",
+                    "timestamp": "full script",
                     "detail": "No valid subtitle cues found.",
                     "fix": "Check that the file is a valid subtitle file with at least one timed cue, then re-run.",
                 }],
@@ -548,7 +553,7 @@ def main():
     args = parser.parse_args()
 
     if not args.video and not args.script:
-        parser.error("Provide a video path or --script <file.srt/.txt>.")
+        parser.error("Provide a video path or --script <file.srt/.ass/.json/.txt>.")
 
     def fail(message: str):
         """Exit with code 2, emitting a JSON error report when --json was requested."""

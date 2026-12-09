@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-seamless-loop-engineer (v1.3.2): Audits end-to-start visual/audio loop seams via
+seamless-loop-engineer (v1.3.3): Audits end-to-start visual/audio loop seams via
 ffmpeg (RGB24 color + luminance delta, head/tail PCM silence, RMS jump) and checks
 scripts/subtitles for narrative loop bridges vs outro cliches.
 """
@@ -145,6 +145,23 @@ def extract_clean_lines(path: Path) -> list[str]:
 def audit_script_loop(script_path: Path) -> dict:
     lines = extract_clean_lines(script_path)
     findings = []
+    if not lines:
+        # An empty script file is a hard failure, scored exactly like the
+        # other pillars score empty input: 0 with a CRITICAL finding
+        # (empty-captions for timed subtitle formats, empty-script for
+        # plain text). build_loop_report applies the 0 score.
+        suffix = script_path.suffix.lower()
+        rule = "empty-captions" if suffix in (".srt", ".ass", ".json") else "empty-script"
+        return {
+            "findings": [{
+                "severity": "CRITICAL",
+                "rule": rule,
+                "detail": "Script file is empty; there is no loop bridge to evaluate.",
+                "fix": "Write the script first (opening hook plus a closing bridge line), then re-run.",
+            }],
+            "seam_preview": "",
+            "empty": True,
+        }
     if len(lines) < 2:
         return {
             "findings": [{
@@ -257,64 +274,67 @@ def audit_video_seam(video_path: Path) -> dict:
             "ffmpeg_fix": None,
         }
 
-    p_head = subprocess.run(
-        [ffmpeg, "-v", "error", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-t", "1.0", "-f", "s16le", "pipe:1"],
-        capture_output=True,
-    )
-    p_tail = subprocess.run(
-        [ffmpeg, "-v", "error", "-sseof", "-1.0", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-t", "1.0", "-f", "s16le", "pipe:1"],
-        capture_output=True,
-    )
-
-    head_sil, rms_start = measure_pcm_edge_silence(p_head.stdout, from_end=False)
-    tail_sil, rms_end = measure_pcm_edge_silence(p_tail.stdout, from_end=True)
-
     trim_start = 0.0
     trim_end = duration
 
     if not has_audio:
+        # No audio stream: skip the head/tail PCM extraction entirely —
+        # FFmpeg would only produce empty output that is discarded anyway.
         findings.append({
             "severity": "MEDIUM",
             "rule": "no-audio-track",
             "detail": "Video has no audio stream, so head/tail silence and click checks at the loop seam could not be measured.",
             "fix": "Add an audio track (music/voiceover) that runs continuously across the loop point, then re-run.",
         })
-    elif p_head.returncode != 0 or p_tail.returncode != 0 or len(p_head.stdout) < 320 or len(p_tail.stdout) < 320:
-        # A non-zero FFmpeg exit code means the decode failed even when some
-        # PCM bytes were produced before the failure; the byte-count check
-        # alone would miss that, so the returncode is authoritative.
-        findings.append({
-            "severity": "HIGH",
-            "rule": "audio-decode-failed",
-            "detail": (
-                "FFmpeg could not decode audio at the loop seam even though the video has an audio stream "
-                f"(head exit code {p_head.returncode}, tail exit code {p_tail.returncode}); the audio seam was not measured."
-            ),
-            "fix": "Re-encode the audio track (e.g., AAC 192k) and re-run the audit.",
-        })
     else:
-        metrics["head_silence_s"] = head_sil
-        metrics["tail_silence_s"] = tail_sil
-        metrics["audio_start_rms"] = rms_start
-        metrics["audio_end_rms"] = rms_end
+        p_head = subprocess.run(
+            [ffmpeg, "-v", "error", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-t", "1.0", "-f", "s16le", "pipe:1"],
+            capture_output=True,
+        )
+        p_tail = subprocess.run(
+            [ffmpeg, "-v", "error", "-sseof", "-1.0", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-t", "1.0", "-f", "s16le", "pipe:1"],
+            capture_output=True,
+        )
 
-        total_seam_gap = round(head_sil + tail_sil, 2)
-        if total_seam_gap > 0.14:
-            trim_start = max(0.0, head_sil - 0.02)
-            trim_end = max(trim_start + 0.5, duration - max(0.0, tail_sil - 0.02))
+        head_sil, rms_start = measure_pcm_edge_silence(p_head.stdout, from_end=False)
+        tail_sil, rms_end = measure_pcm_edge_silence(p_tail.stdout, from_end=True)
+
+        if p_head.returncode != 0 or p_tail.returncode != 0 or len(p_head.stdout) < 320 or len(p_tail.stdout) < 320:
+            # A non-zero FFmpeg exit code means the decode failed even when some
+            # PCM bytes were produced before the failure; the byte-count check
+            # alone would miss that, so the returncode is authoritative.
             findings.append({
-                "severity": "HIGH" if total_seam_gap >= 0.35 else "MEDIUM",
-                "rule": "dead-gap-at-loop-seam",
-                "detail": f"Combined silence across loop seam is {total_seam_gap:.2f}s (tail {tail_sil:.2f}s + head {head_sil:.2f}s).",
-                "fix": f"Trim head to {trim_start:.2f}s and end at {trim_end:.2f}s so audio flows continuously across the loop.",
+                "severity": "HIGH",
+                "rule": "audio-decode-failed",
+                "detail": (
+                    "FFmpeg could not decode audio at the loop seam even though the video has an audio stream "
+                    f"(head exit code {p_head.returncode}, tail exit code {p_tail.returncode}); the audio seam was not measured."
+                ),
+                "fix": "Re-encode the audio track (e.g., AAC 192k) and re-run the audit.",
             })
-        elif abs(rms_start - rms_end) > 0.12:
-            findings.append({
-                "severity": "MEDIUM",
-                "rule": "audio-seam-pop-risk",
-                "detail": f"Abrupt audio level jump at loop boundary (end RMS {rms_end:.3f} vs start RMS {rms_start:.3f}).",
-                "fix": "Apply a 30ms fade-in/out or short `acrossfade` at the loop seam.",
-            })
+        else:
+            metrics["head_silence_s"] = head_sil
+            metrics["tail_silence_s"] = tail_sil
+            metrics["audio_start_rms"] = rms_start
+            metrics["audio_end_rms"] = rms_end
+
+            total_seam_gap = round(head_sil + tail_sil, 2)
+            if total_seam_gap > 0.14:
+                trim_start = max(0.0, head_sil - 0.02)
+                trim_end = max(trim_start + 0.5, duration - max(0.0, tail_sil - 0.02))
+                findings.append({
+                    "severity": "HIGH" if total_seam_gap >= 0.35 else "MEDIUM",
+                    "rule": "dead-gap-at-loop-seam",
+                    "detail": f"Combined silence across loop seam is {total_seam_gap:.2f}s (tail {tail_sil:.2f}s + head {head_sil:.2f}s).",
+                    "fix": f"Trim head to {trim_start:.2f}s and end at {trim_end:.2f}s so audio flows continuously across the loop.",
+                })
+            elif abs(rms_start - rms_end) > 0.12:
+                findings.append({
+                    "severity": "MEDIUM",
+                    "rule": "audio-seam-pop-risk",
+                    "detail": f"Abrupt audio level jump at loop boundary (end RMS {rms_end:.3f} vs start RMS {rms_start:.3f}).",
+                    "fix": "Apply a 30ms fade-in/out or short `acrossfade` at the loop seam.",
+                })
 
     new_dur = max(0.5, trim_end - trim_start)
     fade_out_st = max(0.0, new_dur - 0.04)
@@ -352,10 +372,12 @@ def build_loop_report(video_path: Path | None = None, script_path: Path | None =
         metrics.update(vres.get("metrics", {}))
         ffmpeg_fix = vres.get("ffmpeg_fix")
 
+    script_empty = False
     if script_path is not None:
         sres = audit_script_loop(script_path)
         findings.extend(sres.get("findings", []))
         seam_preview = sres.get("seam_preview")
+        script_empty = bool(sres.get("empty"))
 
     # If ONLY video was requested and video inspection failed (e.g., FFmpeg missing),
     # emit "error" so the orchestrator cleanly skips this pillar instead of scoring 0/20.
@@ -373,6 +395,10 @@ def build_loop_report(video_path: Path | None = None, script_path: Path | None =
 
     penalties = {"CRITICAL": 9, "HIGH": 6, "MEDIUM": 3}
     score = max(0, 20 - sum(penalties.get(f["severity"], 3) for f in findings))
+    if script_empty and video_path is None:
+        # Standalone script audit of an empty file scores 0, consistent
+        # with caption-readability-lint and retention-drop-forensics.
+        score = 0
 
     report = {
         "module": "seamless-loop-engineer",

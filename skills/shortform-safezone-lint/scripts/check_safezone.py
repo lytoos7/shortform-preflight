@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-shortform-safezone-lint (v1.3.2): Audits 9:16 images, videos (via ffmpeg),
+shortform-safezone-lint (v1.3.3): Audits 9:16 images, videos (via ffmpeg),
 and Remotion/Tailwind/HTML/CSS/SVG templates for UI overlay collisions across
 Instagram Reels, YouTube Shorts, and TikTok.
 
@@ -652,7 +652,7 @@ def analyze_code_file(
                 })
 
         # 3. SVG <text y="..."> scaled to detected canvas height (finditer handles minified single-line SVGs)
-        for m_svg_y in re.finditer(r'<text[^>]*\by=["\'](\d+(?:\.\d+)?)["\']', code_line):
+        for m_svg_y in re.finditer(r'<text[^>]*\by=["\'](-?\d+(?:\.\d+)?)["\']', code_line):
             val = float(m_svg_y.group(1))
             if val > safe_bottom_y:
                 findings.append({
@@ -676,7 +676,7 @@ def analyze_code_file(
                 })
 
         # 4. SVG <text x="..."> against the documented left safe-zone margin
-        for m_svg_x in re.finditer(r'<text[^>]*\bx=["\'](\d+(?:\.\d+)?)["\']', code_line):
+        for m_svg_x in re.finditer(r'<text[^>]*\bx=["\'](-?\d+(?:\.\d+)?)["\']', code_line):
             val = float(m_svg_x.group(1))
             if val < safe_left_x:
                 findings.append({

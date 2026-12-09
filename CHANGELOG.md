@@ -5,6 +5,37 @@ All notable changes to `shortform-preflight` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-09
+
+### Fixed
+- `seamless-loop-engineer` now scores an empty script file 0/20 with a
+  CRITICAL `empty-captions` (subtitle formats) or `empty-script` (plain
+  text) finding in standalone script runs, matching the other pillars;
+  previously an empty file scored 17/20 MEDIUM (`short-script`). A one-line
+  script keeps the MEDIUM behaviour.
+- `seamless-loop-engineer` no longer runs the head/tail FFmpeg PCM
+  extraction when the video has no audio stream (the output was always
+  discarded).
+- `retention-drop-forensics`: the empty-subtitle report now uses the same
+  schema as every other path (`mode: "script"`, finding carries
+  `timestamp: "full script"`); the no-argument usage error lists all
+  supported script formats (`.srt/.ass/.json/.txt`); Whisper JSON segments
+  with empty text are skipped when parsing cues (matching
+  `caption-readability-lint`), so a file of only blank segments is detected
+  as `empty-captions`.
+- Safe-zone code lint now measures negative SVG `<text>` coordinates
+  (`x="-20"`, `y="-20"`); the unsigned coordinate regex previously ignored
+  them.
+
+### Added
+- Regression coverage for all of the above, including a strengthened
+  left-edge density lock: the tests now assert the peak edge-density value
+  itself (>= 0.30 for the two-stripe fixture, >= 0.25 for a single stripe
+  at medium sensitivity), which fails if block density ever reverts to the
+  old full-block denominator, plus explicit tests for negative fractional
+  (`-bottom-1/4`) and arbitrary-value (`-bottom-[20px]`, `bottom-[-20px]`)
+  Tailwind offsets.
+
 ## [1.3.2] - 2026-12-09
 
 ### Fixed

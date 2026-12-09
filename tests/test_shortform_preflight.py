@@ -361,7 +361,7 @@ class TestOrchestratorScoring(unittest.TestCase):
         self.assertEqual(possible, 100)
         self.assertGreaterEqual(data["overall_score"], 0)
         self.assertLessEqual(data["overall_score"], 100)
-        self.assertEqual(data["version"], "1.3.2")
+        self.assertEqual(data["version"], "1.3.3")
 
 
 class TestSafeZoneFullBleedAndCompoundClasses(unittest.TestCase):
@@ -691,6 +691,20 @@ class TestSafeZoneNegativeOffsets(unittest.TestCase):
         self.assertEqual(by_zone["bottom_hud_zone"]["severity"], "CRITICAL")
         self.assertEqual(by_zone["left_hud_zone"]["severity"], "HIGH")
 
+    def test_negative_fraction_and_arbitrary_offsets_flagged(self):
+        """Regression (v1.3.3 item 3): the negative fractional (-bottom-1/4)
+        and arbitrary-value (-bottom-[20px], bottom-[-20px]) branches were
+        verified by hand but had no explicit suite coverage."""
+        rep = self._report(
+            "NegForms.tsx",
+            '<div className="-bottom-1/4">A</div>\n'
+            '<div className="-bottom-[20px]">B</div>\n'
+            '<div className="bottom-[-20px]">C</div>\n',
+        )
+        bottom = [f for f in rep["findings"] if f["zone"] == "bottom_hud_zone"]
+        self.assertEqual(len(bottom), 3, f"Findings: {rep['findings']}")
+        self.assertTrue(all(f["severity"] == "CRITICAL" for f in bottom))
+
     def test_negative_non_positional_utilities_not_flagged(self):
         """Negative margins and translate utilities are not positional offsets."""
         rep = self._report(
@@ -735,6 +749,73 @@ class TestEmptyScriptScoring(unittest.TestCase):
         self.assertEqual(rep["score"], 0)
         self.assertEqual(rep["findings"][0]["rule"], "empty-script")
         self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+    def test_empty_captions_schema_matches_other_paths(self):
+        """Regression (v1.3.3 item 4a): the empty-subtitle early return used
+        mode "script-<suffix>" and omitted the finding timestamp, unlike the
+        empty-txt and non-empty paths (mode "script", timestamp present)."""
+        rep = self._pacing("empty.srt", "")
+        self.assertEqual(rep["mode"], "script")
+        self.assertEqual(rep["findings"][0]["timestamp"], "full script")
+
+    def test_whisper_empty_text_segments_count_as_empty(self):
+        """Regression (v1.3.3 item 4c): parse_whisper_cues kept segments
+        whose text was empty, so a Whisper JSON of only blank segments
+        slipped past empty-captions (lint_captions skips them)."""
+        payload = {"segments": [
+            {"start": 0.0, "end": 1.0, "text": ""},
+            {"start": 1.0, "end": 2.0, "text": "   "},
+        ]}
+        rep = self._pacing("blank.json", json.dumps(payload))
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-captions")
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+    def test_cli_usage_hint_lists_all_script_formats(self):
+        """Regression (v1.3.3 item 4b): the no-argument usage error still
+        advertised only .srt/.txt after .ass/.json support landed."""
+        script = ROOT / "skills/retention-drop-forensics/scripts/audit_retention.py"
+        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("file.srt/.ass/.json/.txt", proc.stderr)
+
+
+class TestLoopEmptyScriptScoring(unittest.TestCase):
+    """Regression (v1.3.3 item 2): an empty script scored 17/20 MEDIUM
+    (short-script) in seamless-loop-engineer while the other pillars score
+    empty input 0 CRITICAL; standalone loop runs must match."""
+
+    def _report(self, name: str, content: str):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / name
+            p.write_text(content, encoding="utf-8")
+            return check_loop.build_loop_report(script_path=p)
+
+    def test_empty_txt_scores_zero_critical(self):
+        rep = self._report("empty.txt", "")
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-script")
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+    def test_empty_srt_scores_zero_critical(self):
+        rep = self._report("empty.srt", "")
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-captions")
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+    def test_empty_whisper_json_scores_zero_critical(self):
+        rep = self._report("empty.json", '{"segments": []}')
+        self.assertEqual(rep["score"], 0)
+        self.assertEqual(rep["findings"][0]["rule"], "empty-captions")
+        self.assertEqual(rep["findings"][0]["severity"], "CRITICAL")
+
+    def test_single_line_script_still_medium_not_zero(self):
+        """Only a truly empty file is a hard failure; a one-line script
+        keeps the existing MEDIUM short-script behaviour (17/20)."""
+        rep = self._report("one.txt", "Only one lonely line\n")
+        self.assertEqual(rep["score"], 17)
+        self.assertEqual(rep["findings"][0]["rule"], "short-script")
+        self.assertEqual(rep["findings"][0]["severity"], "MEDIUM")
 
 
 class TestJsonFileNotFoundConsistency(unittest.TestCase):
@@ -814,7 +895,7 @@ class TestLeftEdgeDensityDenominator(unittest.TestCase):
     analysis scale vs the 24px sampling block; dividing by the full block
     area under-reported its density by ~1.6x and missed collisions."""
 
-    def test_left_edge_activity_detected(self):
+    def _stripe_report(self, stripes, sensitivity):
         if not check_safezone.HAS_PIL:
             self.skipTest("Pillow not installed")
         from PIL import Image, ImageDraw
@@ -823,13 +904,81 @@ class TestLeftEdgeDensityDenominator(unittest.TestCase):
             p = Path(td) / "leftedge.png"
             img = Image.new("RGB", (1080, 1920), (255, 255, 255))
             draw = ImageDraw.Draw(img)
-            # High-contrast vertical stripes confined to the left strip
-            # (strip is 0..60px at full res); the rest of the frame is flat.
-            draw.rectangle([0, 0, 15, 1919], fill=(0, 0, 0))
-            draw.rectangle([32, 0, 47, 1919], fill=(0, 0, 0))
+            for x1, x2 in stripes:
+                draw.rectangle([x1, 0, x2, 1919], fill=(0, 0, 0))
             img.save(p)
-            rep = check_safezone.analyze_image_pil(p, zones, sensitivity="high")
+            return check_safezone.analyze_image_pil(p, zones, sensitivity=sensitivity)
+
+    def test_left_edge_activity_detected(self):
+        # High-contrast vertical stripes confined to the left strip
+        # (strip is 0..60px at full res); the rest of the frame is flat.
+        rep = self._stripe_report([(0, 15), (32, 47)], "high")
         self.assertIn("left_hud_zone", {f["zone"] for f in rep["findings"]})
+
+    def test_left_edge_density_value_locks_denominator_fix(self):
+        """Regression lock (v1.3.3 item 1): merely detecting the finding did
+        NOT lock the denominator fix — under the old bw*bh denominator this
+        fixture still produced a finding, just at density 0.25 instead of
+        0.40. Asserting the density value itself fails if the denominator
+        ever reverts to bw*bh (verified by a local revert experiment)."""
+        rep = self._stripe_report([(0, 15), (32, 47)], "high")
+        left = next(f for f in rep["findings"] if f["zone"] == "left_hud_zone")
+        self.assertGreaterEqual(left["peak_edge_density"], 0.30)
+
+    def test_single_stripe_medium_sensitivity_density(self):
+        """A single stripe at medium sensitivity: fixed denominator reports
+        ~0.27 peak density; the old bw*bh denominator reported ~0.17."""
+        rep = self._stripe_report([(16, 31)], "medium")
+        left = next(f for f in rep["findings"] if f["zone"] == "left_hud_zone")
+        self.assertGreaterEqual(left["peak_edge_density"], 0.25)
+
+
+class TestLoopSkipsAudioExtractionWithoutAudioTrack(unittest.TestCase):
+    """Regression (v1.3.3 item 5): the head/tail PCM extraction ran even
+    when the video had no audio stream, and its output was discarded."""
+
+    def test_no_audio_extraction_when_no_audio_stream(self):
+        probe_out = json.dumps({
+            "format": {"duration": "10.0"},
+            "streams": [{"codec_type": "video"}],
+        })
+        calls = []
+
+        def fake_run(cmd, capture_output=False, text=False):
+            calls.append(cmd)
+            if "-show_format" in cmd:  # ffprobe invocation
+                return subprocess.CompletedProcess(cmd, 0, stdout=probe_out, stderr="")
+            # seam frame extracts return a full 64x64 RGB24 frame
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"\x80" * 12288, stderr=b"")
+
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "silent.mp4"
+            video.write_bytes(b"fake")
+            with mock.patch.object(check_loop.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                 mock.patch.object(check_loop.subprocess, "run", side_effect=fake_run):
+                rep = check_loop.audit_video_seam(video)
+
+        self.assertIn("no-audio-track", [f["rule"] for f in rep["findings"]])
+        self.assertFalse(
+            any("s16le" in cmd for cmd in calls),
+            f"PCM audio extraction ran for a silent video: {calls}",
+        )
+
+
+class TestSvgNegativeCoordinates(unittest.TestCase):
+    """Regression (v1.3.3 item 6): SVG <text> coordinates are signed, but
+    the unsigned regex silently ignored negative values like y="-20"."""
+
+    def test_negative_svg_text_coordinates_flagged(self):
+        zones = check_safezone.load_hud_zones()
+        svg = '<svg viewBox="0 0 360 640"><text x="-20" y="-20">Off</text></svg>'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "neg.svg"
+            p.write_text(svg, encoding="utf-8")
+            rep = check_safezone.analyze_code_file(p, zones)
+        by_zone = {f["zone"]: f for f in rep["findings"]}
+        self.assertEqual(by_zone["top_hud_zone"]["severity"], "HIGH")
+        self.assertEqual(by_zone["left_hud_zone"]["severity"], "HIGH")
 
 
 if __name__ == "__main__":

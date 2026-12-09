@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-shortform-preflight (v1.3.2): Unified 4-pillar pre-upload auditor (strictly 0-100)
+shortform-preflight (v1.3.3): Unified 4-pillar pre-upload auditor (strictly 0-100)
 combining safe-zone, retention/audio, caption readability, and loop smoothness.
 """
 
@@ -236,7 +236,7 @@ def main():
         verdict = "READY TO PUBLISH"
 
     summary = {
-        "version": "1.3.2",
+        "version": "1.3.3",
         "overall_score": normalized_score,
         "raw_points": f"{earned}/{possible}",
         "verdict": verdict,

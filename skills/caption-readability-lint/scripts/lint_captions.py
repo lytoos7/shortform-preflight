@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-caption-readability-lint (v1.3.2): Zero-dependency linter & auto-fixer for
+caption-readability-lint (v1.3.3): Zero-dependency linter & auto-fixer for
 short-form subtitles (.srt, .ass, and Whisper .json).
 
 Features:
